@@ -1,0 +1,21 @@
+EXPORTS
+    ApplyCompatResolutionQuirking=fm_stub_0 @1
+    CompatString=fm_stub_1 @2
+    CompatValue=fm_stub_2 @3
+    CreateDXGIFactory=fm_stub_3 @10
+    CreateDXGIFactory1=fm_stub_4 @11
+    CreateDXGIFactory2=fm_stub_5 @12
+    DXGID3D10CreateDevice=fm_stub_6 @13
+    DXGID3D10CreateLayeredDevice=fm_stub_7 @14
+    DXGID3D10GetLayeredDeviceSize=fm_stub_8 @15
+    DXGID3D10RegisterLayers=fm_stub_9 @16
+    DXGIDeclareAdapterRemovalSupport=fm_stub_10 @17
+    DXGIDisableVBlankVirtualization=fm_stub_11 @18
+    DXGIDumpJournal=fm_stub_12 @4
+    DXGIGetDebugInterface1=fm_stub_13 @19
+    DXGIReportAdapterConfiguration=fm_stub_14 @20
+    PIXBeginCapture=fm_stub_15 @5
+    PIXEndCapture=fm_stub_16 @6
+    PIXGetCaptureState=fm_stub_17 @7
+    SetAppCompatStringPointer=fm_stub_18 @8
+    UpdateHMDEmulationStatus=fm_stub_19 @9

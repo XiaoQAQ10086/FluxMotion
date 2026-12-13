@@ -1,0 +1,889 @@
+#include "backends/nvof/nvof_backend.hpp"
+
+#include <windows.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "MinHook.h"
+#include "backends/nvof/nvof_synthesizer.hpp"
+#include "backends/nvof/nvof_vulkan.hpp"
+#include "common/jsonl_logger.hpp"
+#include "core/telemetry_hud.hpp"
+
+namespace fm::nvof {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+using CreateDXGIFactory1Fn = HRESULT (WINAPI*)(REFIID, void**);
+using D3D11CreateDeviceFn  = HRESULT (WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+                                               const D3D_FEATURE_LEVEL*, UINT, UINT,
+                                               ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+using D3D11CreateDeviceAndSwapChainFn = HRESULT (WINAPI*)(
+    IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+    const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+using CreateSwapChainFn = HRESULT (WINAPI*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using CreateSwapChainForHwndFn = HRESULT (WINAPI*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+using PresentFn       = HRESULT (WINAPI*)(IDXGISwapChain*, UINT, UINT);
+using Present1Fn      = HRESULT (WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+using ResizeBuffersFn = HRESULT (WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using LoadLibraryExWFn = HMODULE (WINAPI*)(LPCWSTR, HANDLE, DWORD);
+
+DXGI_FORMAT non_srgb(DXGI_FORMAT f) noexcept {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    default: return f;
+    }
+}
+
+// ============================================================================
+// Per-SwapChain Session (handles both D3D11 native & D3D12 zero-stall SharedFence interop)
+// ============================================================================
+struct D3D12Interop {
+    ComPtr<ID3D12Device> dev12;
+    ComPtr<ID3D12CommandQueue> queue12;
+    ComPtr<ID3D12CommandAllocator> alloc12;
+    ComPtr<ID3D12GraphicsCommandList> cmd12;
+    ComPtr<ID3D12Fence> fence12;
+    HANDLE fence_event = nullptr;
+    std::uint64_t fence_val = 0;
+
+    ComPtr<ID3D12Resource> shared_in12;
+    ComPtr<ID3D12Resource> shared_out12;
+    ComPtr<ID3D12Resource> backup12;
+
+    ComPtr<ID3D11Device> dev11;
+    ComPtr<ID3D11DeviceContext> ctx11;
+    ComPtr<ID3D11DeviceContext4> ctx11_4;
+    ComPtr<ID3D11Fence> fence11;
+    ComPtr<ID3D11Texture2D> shared_in11;
+    ComPtr<ID3D11Texture2D> shared_out11;
+
+    UINT width = 0;
+    UINT height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    bool ready = false;
+
+    ~D3D12Interop() { reset(); }
+
+    void wait_idle() noexcept {
+        if (queue12 && fence12 && fence_event) {
+            const std::uint64_t target = ++fence_val;
+            if (SUCCEEDED(queue12->Signal(fence12.Get(), target))) {
+                if (fence12->GetCompletedValue() < target) {
+                    fence12->SetEventOnCompletion(target, fence_event);
+                    WaitForSingleObject(fence_event, 500);
+                }
+            }
+        }
+    }
+
+    void reset() noexcept {
+        wait_idle();
+        shared_out11.Reset();
+        shared_in11.Reset();
+        fence11.Reset();
+        ctx11_4.Reset();
+        ctx11.Reset();
+        dev11.Reset();
+        backup12.Reset();
+        shared_out12.Reset();
+        shared_in12.Reset();
+        fence12.Reset();
+        cmd12.Reset();
+        alloc12.Reset();
+        dev12.Reset();
+        if (fence_event) {
+            CloseHandle(fence_event);
+            fence_event = nullptr;
+        }
+        ready = false;
+    }
+
+    bool init(ID3D12CommandQueue* q, UINT w, UINT h, DXGI_FORMAT fmt) noexcept {
+        reset();
+        if (!q || w < 320 || h < 240) return false;
+        queue12 = q;
+        if (FAILED(q->GetDevice(IID_PPV_ARGS(&dev12))) || !dev12) return false;
+
+        if (FAILED(dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc12)))) return false;
+        if (FAILED(dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc12.Get(), nullptr, IID_PPV_ARGS(&cmd12)))) return false;
+        cmd12->Close();
+
+        if (FAILED(dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence12)))) return false;
+        fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!fence_event) return false;
+
+        // Create private D3D11 device on the exact same DXGI adapter
+        HMODULE d3d11_mod = GetModuleHandleW(L"d3d11.dll");
+        if (!d3d11_mod) d3d11_mod = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto fn_d3d11 = d3d11_mod ? reinterpret_cast<D3D11CreateDeviceFn>(GetProcAddress(d3d11_mod, "D3D11CreateDevice")) : nullptr;
+        if (!fn_d3d11) return false;
+
+        ComPtr<IDXGIAdapter> adapter;
+        HMODULE dxgi_mod = GetModuleHandleW(L"dxgi.dll");
+        auto fn_cf1 = dxgi_mod ? reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgi_mod, "CreateDXGIFactory1")) : nullptr;
+        if (fn_cf1) {
+            ComPtr<IDXGIFactory4> f4;
+            if (SUCCEEDED(fn_cf1(IID_PPV_ARGS(&f4))) && f4) {
+                const LUID luid = dev12->GetAdapterLuid();
+                f4->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+            }
+        }
+
+        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        const D3D_DRIVER_TYPE drv = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+        if (FAILED(fn_d3d11(adapter.Get(), drv, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            levels, 2, D3D11_SDK_VERSION, &dev11, nullptr, &ctx11))) {
+            return false;
+        }
+        if (FAILED(ctx11.As(&ctx11_4))) return false;
+
+        ComPtr<ID3D11Device5> dev11_5;
+        if (FAILED(dev11.As(&dev11_5))) return false;
+
+        // Share fence D3D12 -> D3D11
+        HANDLE h_fence = nullptr;
+        if (FAILED(dev12->CreateSharedHandle(fence12.Get(), nullptr, GENERIC_ALL, nullptr, &h_fence))) return false;
+        const HRESULT hr_f = dev11_5->OpenSharedFence(h_fence, IID_PPV_ARGS(&fence11));
+        CloseHandle(h_fence);
+        if (FAILED(hr_f)) return false;
+
+        const DXGI_FORMAT eff_fmt = non_srgb(fmt);
+        auto make_shared_pair = [&](ComPtr<ID3D12Resource>& r12, ComPtr<ID3D11Texture2D>& r11) -> bool {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = w;
+            rd.Height = h;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.Format = eff_fmt;
+            rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+            if (FAILED(dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd,
+                                                      D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r12)))) {
+                return false;
+            }
+            HANDLE h_res = nullptr;
+            if (FAILED(dev12->CreateSharedHandle(r12.Get(), nullptr, GENERIC_ALL, nullptr, &h_res))) return false;
+            const HRESULT hr = dev11_5->OpenSharedResource1(h_res, IID_PPV_ARGS(&r11));
+            CloseHandle(h_res);
+            return SUCCEEDED(hr);
+        };
+
+        if (!make_shared_pair(shared_in12, shared_in11) || !make_shared_pair(shared_out12, shared_out11)) {
+            return false;
+        }
+
+        // Pure D3D12 backup texture for ultra-fast original frame restoration
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = eff_fmt;
+        rd.SampleDesc.Count = 1;
+        if (FAILED(dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&backup12)))) {
+            return false;
+        }
+
+        width = w;
+        height = h;
+        format = eff_fmt;
+        ready = true;
+        return true;
+    }
+
+    bool copy_backbuf_to_in_and_backup(ID3D12Resource* backbuf) noexcept {
+        if (!ready || !backbuf) return false;
+        wait_idle();
+        if (FAILED(alloc12->Reset()) || FAILED(cmd12->Reset(alloc12.Get(), nullptr))) return false;
+
+        D3D12_RESOURCE_BARRIER b_pre[2]{};
+        b_pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_pre[0].Transition = { backbuf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        b_pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_pre[1].Transition = { shared_in12.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
+        cmd12->ResourceBarrier(2, b_pre);
+
+        cmd12->CopyResource(shared_in12.Get(), backbuf);
+        cmd12->CopyResource(backup12.Get(), backbuf);
+
+        D3D12_RESOURCE_BARRIER b_post[2]{};
+        b_post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_post[0].Transition = { backbuf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT };
+        b_post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_post[1].Transition = { shared_in12.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON };
+        cmd12->ResourceBarrier(2, b_post);
+
+        if (FAILED(cmd12->Close())) return false;
+        ID3D12CommandList* lists[] = { cmd12.Get() };
+        queue12->ExecuteCommandLists(1, lists);
+
+        const std::uint64_t sig = ++fence_val;
+        if (FAILED(queue12->Signal(fence12.Get(), sig))) return false;
+        return SUCCEEDED(ctx11_4->Wait(fence11.Get(), sig));
+    }
+
+    bool copy_src12_to_backbuf(ID3D12Resource* src12, D3D12_RESOURCE_STATES src_rest_state,
+                               ID3D12Resource* backbuf, bool wait_d3d11) noexcept {
+        if (!ready || !src12 || !backbuf) return false;
+        if (wait_d3d11) {
+            const std::uint64_t sig = ++fence_val;
+            if (FAILED(ctx11_4->Signal(fence11.Get(), sig))) return false;
+            ctx11->Flush();
+            if (FAILED(queue12->Wait(fence12.Get(), sig))) return false;
+        }
+        // Ensure prior allocator work finished before resetting
+        wait_idle();
+        if (FAILED(alloc12->Reset()) || FAILED(cmd12->Reset(alloc12.Get(), nullptr))) return false;
+
+        D3D12_RESOURCE_BARRIER b_pre[2]{};
+        b_pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_pre[0].Transition = { backbuf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST };
+        b_pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_pre[1].Transition = { src12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                src_rest_state, D3D12_RESOURCE_STATE_COPY_SOURCE };
+        cmd12->ResourceBarrier(2, b_pre);
+
+        cmd12->CopyResource(backbuf, src12);
+
+        D3D12_RESOURCE_BARRIER b_post[2]{};
+        b_post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_post[0].Transition = { backbuf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT };
+        b_post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b_post[1].Transition = { src12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_SOURCE, src_rest_state };
+        cmd12->ResourceBarrier(2, b_post);
+
+        if (FAILED(cmd12->Close())) return false;
+        ID3D12CommandList* lists[] = { cmd12.Get() };
+        queue12->ExecuteCommandLists(1, lists);
+        return true;
+    }
+};
+
+struct SwapChainSession {
+    std::mutex mu;
+    bool is_d3d12 = false;
+    bool failed = false;
+    bool announced = false;
+    ComPtr<ID3D12CommandQueue> d3d12_queue;
+    D3D12Interop d12;
+    NvofSynthesizer synth;
+    HWND hwnd = nullptr;
+
+    void reset_resources() noexcept {
+        synth.reset();
+        d12.reset();
+    }
+};
+
+struct State {
+    fm::config::Config cfg;
+    fm::gpu::ProbeResult gpu;
+    LARGE_INTEGER qpc_freq{};
+
+    CreateSwapChainFn orig_create_sc = nullptr;
+    CreateSwapChainForHwndFn orig_create_sc_hwnd = nullptr;
+    D3D11CreateDeviceFn orig_d3d11_create_dev = nullptr;
+    D3D11CreateDeviceAndSwapChainFn orig_d3d11_create_sc = nullptr;
+
+    PresentFn orig_present = nullptr;
+    Present1Fn orig_present1 = nullptr;
+    ResizeBuffersFn orig_resize = nullptr;
+    LoadLibraryExWFn orig_load_lib_ex_w = nullptr;
+
+    std::atomic_bool factory_hooked{false};
+    std::atomic_bool present_hooked{false};
+    std::atomic_bool present1_hooked{false};
+    std::atomic_bool resize_hooked{false};
+    std::atomic_bool active_confirmed{false};
+    std::atomic_uint64_t generated_frames{0};
+
+    std::mutex sessions_mu;
+    std::unordered_map<IDXGISwapChain*, std::unique_ptr<SwapChainSession>> sessions;
+    char summary[128] = "nvof_initializing";
+};
+
+State& nv_state() {
+    // Intentionally immortal heap-allocated singleton so process termination (ExitProcess)
+    // never invokes D3D11/D3D12 COM Release() or nvOFDestroy() under the OS Loader Lock.
+    static State* s = new State();
+    return *s;
+}
+#define g_nv (nv_state())
+thread_local bool t_in_nvof_present = false;
+thread_local bool t_in_nvof_internal = false;
+
+struct ScopedFlag {
+    bool& flag;
+    bool prev;
+    explicit ScopedFlag(bool& f) : flag(f), prev(f) { flag = true; }
+    ~ScopedFlag() { flag = prev; }
+};
+
+void set_summary(const char* s) {
+    strncpy_s(g_nv.summary, sizeof(g_nv.summary), s, _TRUNCATE);
+}
+
+int nvof_perf_tier() noexcept {
+    return 0; // Locked 1:1 Parity (SLOW + Bicubic)
+}
+
+const char* nvof_tier_desc() noexcept {
+    return "Parity(SLOW+Bicubic)";
+}
+
+void maybe_boost_render_thread() noexcept {
+    // Locked Parity mode keeps game thread scheduling untouched
+}
+
+SwapChainSession* get_or_create_session(IDXGISwapChain* sc, IUnknown* dev_or_queue) {
+    std::lock_guard<std::mutex> lk(g_nv.sessions_mu);
+    auto& slot = g_nv.sessions[sc];
+    if (!slot) {
+        slot = std::make_unique<SwapChainSession>();
+    }
+    if (dev_or_queue && !slot->d3d12_queue) {
+        ComPtr<ID3D12CommandQueue> q;
+        if (SUCCEEDED(dev_or_queue->QueryInterface(IID_PPV_ARGS(&q))) && q) {
+            slot->is_d3d12 = true;
+            slot->d3d12_queue = q;
+        }
+    }
+    return slot.get();
+}
+
+// Execute NVOF 2x frame generation for one Present call (returns true if we handled both Presents)
+bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
+                           const DXGI_PRESENT_PARAMETERS* params1, HRESULT& out_hr) {
+    if (!sc || (flags & DXGI_PRESENT_TEST) != 0) return false;
+
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(sc->GetDesc(&desc)) || desc.BufferDesc.Width < 320 || desc.BufferDesc.Height < 240) {
+        return false;
+    }
+
+    SwapChainSession* sess = get_or_create_session(sc, nullptr);
+    std::lock_guard<std::mutex> lk(sess->mu);
+    if (sess->failed) return false;
+
+    sess->hwnd = desc.OutputWindow;
+    const int perf_tier = nvof_perf_tier();
+    const bool allow_tearing = (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+    const UINT gen_flags = (sync_interval == 0 && allow_tearing && desc.Windowed)
+                               ? DXGI_PRESENT_ALLOW_TEARING
+                               : 0u;
+    const UINT gen_sync = (sync_interval > 0) ? 1u : 0u;
+
+    auto do_present = [&](UINT si, UINT fl) -> HRESULT {
+        if (params1 && g_nv.orig_present1) {
+            return g_nv.orig_present1(static_cast<IDXGISwapChain1*>(sc), si, fl, params1);
+        }
+        return g_nv.orig_present(sc, si, fl);
+    };
+
+    if (!sess->is_d3d12) {
+        // Check if this is actually a D3D11 SwapChain
+        ComPtr<ID3D11Device> dev11;
+        if (FAILED(sc->GetDevice(IID_PPV_ARGS(&dev11))) || !dev11) {
+            return false;
+        }
+        ComPtr<ID3D11DeviceContext> ctx11;
+        dev11->GetImmediateContext(&ctx11);
+        if (!ctx11) return false;
+
+        if (!sess->synth.ready() || sess->synth.width() != desc.BufferDesc.Width ||
+            sess->synth.height() != desc.BufferDesc.Height ||
+            sess->synth.perf_tier() != perf_tier) {
+            if (!sess->synth.initialize(dev11.Get(), ctx11.Get(),
+                                        desc.BufferDesc.Width, desc.BufferDesc.Height,
+                                        desc.BufferDesc.Format, perf_tier)) {
+                sess->failed = true;
+                FM_LOG_ERR("[NVOF] D3D11 synthesizer init failed for %ux%u.",
+                           desc.BufferDesc.Width, desc.BufferDesc.Height);
+                return false;
+            }
+            if (!sess->announced) {
+                sess->announced = true;
+                g_nv.active_confirmed = true;
+                set_summary("nvof_d3d11_active");
+                fm::telemetry::notify_api_activity("D3D11", desc.OutputWindow, true);
+                FM_LOG_INF("[Checklist 5/6] NVOF D3D11 2x frame generation ACTIVE (%ux%u, mode=%s)!",
+                           desc.BufferDesc.Width, desc.BufferDesc.Height,
+                           nvof_tier_desc());
+            }
+        }
+
+        ComPtr<ID3D11Texture2D> backbuf;
+        if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&backbuf))) || !backbuf) return false;
+
+        const bool generated = sess->synth.process_frame(backbuf.Get());
+        if (!generated) {
+            return false; // Frame #1 seeded history; let caller do normal single Present
+        }
+
+        // 1. Write midpoint frame (t=0.5) & Present
+        if (!sess->synth.blit_to_texture(sess->synth.generated_texture(), backbuf.Get())) {
+            return false;
+        }
+        HRESULT hr_gen = do_present(gen_sync, gen_flags);
+        if (FAILED(hr_gen)) {
+            out_hr = hr_gen;
+            return true;
+        }
+
+        // 2. Re-fetch backbuffer (rotates on Flip-Model), restore original real frame (t=1.0) & Present
+        backbuf.Reset();
+        if (SUCCEEDED(sc->GetBuffer(0, IID_PPV_ARGS(&backbuf))) && backbuf) {
+            sess->synth.blit_to_texture(sess->synth.current_original_texture(), backbuf.Get());
+        }
+        out_hr = do_present(sync_interval, flags);
+        ++g_nv.generated_frames;
+        return true;
+    }
+
+    // D3D12 Path: Zero-CPU-stall SharedFence interop
+    if (!sess->d3d12_queue) return false;
+
+    if (!sess->d12.ready || sess->d12.width != desc.BufferDesc.Width ||
+        sess->d12.height != desc.BufferDesc.Height ||
+        sess->synth.perf_tier() != perf_tier) {
+        sess->reset_resources();
+        if (!sess->d12.init(sess->d3d12_queue.Get(), desc.BufferDesc.Width, desc.BufferDesc.Height,
+                            desc.BufferDesc.Format) ||
+            !sess->synth.initialize(sess->d12.dev11.Get(), sess->d12.ctx11.Get(),
+                                    desc.BufferDesc.Width, desc.BufferDesc.Height,
+                                    desc.BufferDesc.Format, perf_tier)) {
+            sess->failed = true;
+            FM_LOG_ERR("[NVOF] D3D12 cross-API NVOF init failed for %ux%u.",
+                       desc.BufferDesc.Width, desc.BufferDesc.Height);
+            return false;
+        }
+        if (!sess->announced) {
+            sess->announced = true;
+            g_nv.active_confirmed = true;
+            set_summary("nvof_d3d12_active");
+            fm::telemetry::notify_api_activity("D3D12", desc.OutputWindow, true);
+            FM_LOG_INF("[Checklist 5/6] NVOF D3D12 2x frame generation ACTIVE (%ux%u, SharedFence, mode=%s)!",
+                       desc.BufferDesc.Width, desc.BufferDesc.Height,
+                       nvof_tier_desc());
+        }
+    }
+
+    ComPtr<IDXGISwapChain3> sc3;
+    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return false;
+
+    const UINT idx0 = sc3->GetCurrentBackBufferIndex();
+    ComPtr<ID3D12Resource> bb0;
+    if (FAILED(sc->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) || !bb0) return false;
+
+    // 1. D3D12 copies backbuffer -> shared_in12 & backup12, signals fence to D3D11
+    if (!sess->d12.copy_backbuf_to_in_and_backup(bb0.Get())) return false;
+
+    // 2. Private D3D11 + NVOF synthesizes t=0.5 frame
+    const bool generated = sess->synth.process_frame(sess->d12.shared_in11.Get());
+    if (!generated) {
+        return false; // Frame #1 seeded history
+    }
+
+    // 3. D3D11 copies synthesized frame -> shared_out11, signals fence to D3D12 -> copy to bb0 -> Present
+    sess->d12.ctx11->CopyResource(sess->d12.shared_out11.Get(), sess->synth.generated_texture());
+    if (!sess->d12.copy_src12_to_backbuf(sess->d12.shared_out12.Get(), D3D12_RESOURCE_STATE_COMMON,
+                                         bb0.Get(), true)) {
+        return false;
+    }
+    HRESULT hr_gen = do_present(gen_sync, gen_flags);
+    if (FAILED(hr_gen)) {
+        out_hr = hr_gen;
+        return true;
+    }
+
+    // 4. Restore original real frame from backup12 into rotated backbuffer -> Present
+    const UINT idx1 = sc3->GetCurrentBackBufferIndex();
+    ComPtr<ID3D12Resource> bb1;
+    if (SUCCEEDED(sc->GetBuffer(idx1, IID_PPV_ARGS(&bb1))) && bb1) {
+        sess->d12.copy_src12_to_backbuf(sess->d12.backup12.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                        bb1.Get(), false);
+    }
+    out_hr = do_present(sync_interval, flags);
+    ++g_nv.generated_frames;
+    return true;
+}
+
+HRESULT WINAPI hooked_present(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
+    if (t_in_nvof_present || t_in_nvof_internal) {
+        return g_nv.orig_present(sc, sync_interval, flags);
+    }
+    ScopedFlag guard(t_in_nvof_present);
+    maybe_boost_render_thread();
+
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    HRESULT hr = S_OK;
+    if (!run_nvof_present_pair(sc, sync_interval, flags, nullptr, hr)) {
+        hr = g_nv.orig_present(sc, sync_interval, flags);
+    }
+    QueryPerformanceCounter(&t1);
+
+    if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0 && g_nv.qpc_freq.QuadPart > 0) {
+        const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                          static_cast<double>(g_nv.qpc_freq.QuadPart);
+        SwapChainSession* sess = get_or_create_session(sc, nullptr);
+        fm::telemetry::record_present_sample(ms, sess->is_d3d12 ? "D3D12" : "D3D11", sess->hwnd);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT flags,
+                               const DXGI_PRESENT_PARAMETERS* params) {
+    if (t_in_nvof_present || t_in_nvof_internal) {
+        return g_nv.orig_present1(sc, sync_interval, flags, params);
+    }
+    ScopedFlag guard(t_in_nvof_present);
+    maybe_boost_render_thread();
+
+    LARGE_INTEGER t0{}, t1{};
+    QueryPerformanceCounter(&t0);
+    HRESULT hr = S_OK;
+    if (!run_nvof_present_pair(sc, sync_interval, flags, params, hr)) {
+        hr = g_nv.orig_present1(sc, sync_interval, flags, params);
+    }
+    QueryPerformanceCounter(&t1);
+
+    if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0 && g_nv.qpc_freq.QuadPart > 0) {
+        const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                          static_cast<double>(g_nv.qpc_freq.QuadPart);
+        SwapChainSession* sess = get_or_create_session(sc, nullptr);
+        fm::telemetry::record_present_sample(ms, sess->is_d3d12 ? "D3D12" : "D3D11", sess->hwnd);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_resize_buffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h,
+                                     DXGI_FORMAT fmt, UINT flags) {
+    if (sc && !t_in_nvof_internal) {
+        std::lock_guard<std::mutex> lk(g_nv.sessions_mu);
+        if (auto it = g_nv.sessions.find(sc); it != g_nv.sessions.end() && it->second) {
+            std::lock_guard<std::mutex> slk(it->second->mu);
+            it->second->reset_resources();
+        }
+    }
+    return g_nv.orig_resize(sc, count, w, h, fmt, flags);
+}
+
+inline bool is_flip_effect(DXGI_SWAP_EFFECT se) noexcept {
+    return se == DXGI_SWAP_EFFECT_FLIP_DISCARD || se == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+}
+
+void maybe_tune_d3d11_frame_latency(IUnknown* dev) noexcept {
+    if (!dev || !g_nv.cfg.effective_triple_buffering()) return;
+    ComPtr<IDXGIDevice1> d1;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d1))) && d1) {
+        const UINT target = static_cast<UINT>(g_nv.cfg.effective_max_frame_latency());
+        UINT cur = 0;
+        if (FAILED(d1->GetMaximumFrameLatency(&cur)) || cur < target) {
+            if (SUCCEEDED(d1->SetMaximumFrameLatency(target))) {
+                FM_LOG_INF("[NVOF] Tuned IDXGIDevice1::SetMaximumFrameLatency(%u).", target);
+            }
+        }
+    }
+}
+
+void attach_swapchain(IDXGISwapChain* sc, IUnknown* dev_or_queue) {
+    if (!sc) return;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(sc->GetDesc(&desc)) || desc.BufferDesc.Width < 320 || desc.BufferDesc.Height < 240) {
+        return;
+    }
+
+    SwapChainSession* sess = get_or_create_session(sc, dev_or_queue);
+    FM_LOG_INF("[Checklist 5/6] NVOF observed %s SwapChain SC=%p %ux%u fmt=%u swapEffect=%u bufs=%u flags=0x%X",
+               sess->is_d3d12 ? "D3D12" : "D3D11", sc,
+               desc.BufferDesc.Width, desc.BufferDesc.Height,
+               unsigned(desc.BufferDesc.Format), unsigned(desc.SwapEffect),
+               desc.BufferCount, desc.Flags);
+
+    void** vtbl = *reinterpret_cast<void***>(sc);
+    if (!vtbl) return;
+    if (vtbl[8] && !g_nv.present_hooked.exchange(true)) {
+        if (MH_CreateHook(vtbl[8], reinterpret_cast<void*>(&hooked_present),
+                          reinterpret_cast<void**>(&g_nv.orig_present)) == MH_OK) {
+            MH_EnableHook(vtbl[8]);
+        }
+    }
+    if (vtbl[13] && !g_nv.resize_hooked.exchange(true)) {
+        if (MH_CreateHook(vtbl[13], reinterpret_cast<void*>(&hooked_resize_buffers),
+                          reinterpret_cast<void**>(&g_nv.orig_resize)) == MH_OK) {
+            MH_EnableHook(vtbl[13]);
+        }
+    }
+    ComPtr<IDXGISwapChain1> sc1;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+        void** vtbl1 = *reinterpret_cast<void***>(sc1.Get());
+        if (vtbl1 && vtbl1[22] && !g_nv.present1_hooked.exchange(true)) {
+            if (MH_CreateHook(vtbl1[22], reinterpret_cast<void*>(&hooked_present1),
+                              reinterpret_cast<void**>(&g_nv.orig_present1)) == MH_OK) {
+                MH_EnableHook(vtbl1[22]);
+            }
+        }
+    }
+}
+
+HRESULT WINAPI hooked_create_sc(IDXGIFactory* self, IUnknown* dev,
+                                DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** pp_sc) {
+    DXGI_SWAP_CHAIN_DESC mod{};
+    bool promoted = false;
+    ComPtr<ID3D11Device> d11;
+    if (desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
+        desc->BufferDesc.Width >= 320 && desc->BufferDesc.Height >= 240 &&
+        is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
+        dev && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d11)))) {
+        mod = *desc;
+        mod.BufferCount = 3;
+        promoted = true;
+    }
+    HRESULT hr = g_nv.orig_create_sc(self, dev, promoted ? &mod : desc, pp_sc);
+    if (promoted && FAILED(hr)) {
+        promoted = false;
+        hr = g_nv.orig_create_sc(self, dev, desc, pp_sc);
+    }
+    if (!t_in_nvof_internal && SUCCEEDED(hr) && pp_sc && *pp_sc) {
+        ScopedFlag guard(t_in_nvof_internal);
+        if (promoted) {
+            FM_LOG_INF("[NVOF] Promoted D3D11 Flip-Model SwapChain BufferCount 2 -> 3.");
+        }
+        if (d11) maybe_tune_d3d11_frame_latency(dev);
+        attach_swapchain(*pp_sc, dev);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_create_sc_hwnd(IDXGIFactory2* self, IUnknown* dev, HWND hwnd,
+                                     const DXGI_SWAP_CHAIN_DESC1* desc,
+                                     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs_desc,
+                                     IDXGIOutput* out, IDXGISwapChain1** pp_sc) {
+    DXGI_SWAP_CHAIN_DESC1 mod{};
+    bool promoted = false;
+    ComPtr<ID3D11Device> d11;
+    if (desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
+        desc->Width >= 320 && desc->Height >= 240 &&
+        is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
+        dev && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d11)))) {
+        mod = *desc;
+        mod.BufferCount = 3;
+        promoted = true;
+    }
+    HRESULT hr = g_nv.orig_create_sc_hwnd(self, dev, hwnd, promoted ? &mod : desc, fs_desc, out, pp_sc);
+    if (promoted && FAILED(hr)) {
+        promoted = false;
+        hr = g_nv.orig_create_sc_hwnd(self, dev, hwnd, desc, fs_desc, out, pp_sc);
+    }
+    if (!t_in_nvof_internal && SUCCEEDED(hr) && pp_sc && *pp_sc) {
+        ScopedFlag guard(t_in_nvof_internal);
+        if (promoted) {
+            FM_LOG_INF("[NVOF] Promoted D3D11 Flip-Model SwapChain BufferCount 2 -> 3.");
+        }
+        if (d11) maybe_tune_d3d11_frame_latency(dev);
+        attach_swapchain(*pp_sc, dev);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_d3d11_create_dev(
+    IDXGIAdapter* adapter, D3D_DRIVER_TYPE drv_type, HMODULE sw, UINT flags,
+    const D3D_FEATURE_LEVEL* levels, UINT num_levels, UINT sdk_ver,
+    ID3D11Device** pp_dev, D3D_FEATURE_LEVEL* out_level, ID3D11DeviceContext** pp_ctx) {
+    const HRESULT hr = g_nv.orig_d3d11_create_dev(
+        adapter, drv_type, sw, flags, levels, num_levels, sdk_ver, pp_dev, out_level, pp_ctx);
+    if (!t_in_nvof_internal && SUCCEEDED(hr) && pp_dev && *pp_dev) {
+        maybe_tune_d3d11_frame_latency(*pp_dev);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_d3d11_create_dev_sc(
+    IDXGIAdapter* adapter, D3D_DRIVER_TYPE drv_type, HMODULE sw, UINT flags,
+    const D3D_FEATURE_LEVEL* levels, UINT num_levels, UINT sdk_ver,
+    const DXGI_SWAP_CHAIN_DESC* sc_desc, IDXGISwapChain** pp_sc,
+    ID3D11Device** pp_dev, D3D_FEATURE_LEVEL* out_level, ID3D11DeviceContext** pp_ctx) {
+    DXGI_SWAP_CHAIN_DESC mod{};
+    bool promoted = false;
+    if (sc_desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
+        sc_desc->BufferDesc.Width >= 320 && sc_desc->BufferDesc.Height >= 240 &&
+        is_flip_effect(sc_desc->SwapEffect) && sc_desc->BufferCount == 2) {
+        mod = *sc_desc;
+        mod.BufferCount = 3;
+        promoted = true;
+    }
+    HRESULT hr = g_nv.orig_d3d11_create_sc(
+        adapter, drv_type, sw, flags, levels, num_levels, sdk_ver,
+        promoted ? &mod : sc_desc, pp_sc, pp_dev, out_level, pp_ctx);
+    if (promoted && FAILED(hr)) {
+        promoted = false;
+        hr = g_nv.orig_d3d11_create_sc(
+            adapter, drv_type, sw, flags, levels, num_levels, sdk_ver,
+            sc_desc, pp_sc, pp_dev, out_level, pp_ctx);
+    }
+    if (!t_in_nvof_internal && SUCCEEDED(hr) && pp_sc && *pp_sc) {
+        ScopedFlag guard(t_in_nvof_internal);
+        if (promoted) {
+            FM_LOG_INF("[NVOF] Promoted D3D11 Flip-Model SwapChain BufferCount 2 -> 3.");
+        }
+        if (pp_dev && *pp_dev) maybe_tune_d3d11_frame_latency(*pp_dev);
+        attach_swapchain(*pp_sc, pp_dev ? *pp_dev : nullptr);
+    }
+    return hr;
+}
+
+HMODULE WINAPI hooked_load_library_ex_w(LPCWSTR lib_name, HANDLE file, DWORD flags) {
+    HMODULE mod = g_nv.orig_load_lib_ex_w(lib_name, file, flags);
+    if (!mod || !lib_name || !g_nv.cfg.enable_vulkan) return mod;
+
+    const wchar_t* s1 = std::wcsrchr(lib_name, L'\\');
+    const wchar_t* s2 = std::wcsrchr(lib_name, L'/');
+    const wchar_t* slash = (s1 && s2) ? ((s1 > s2) ? s1 : s2) : (s1 ? s1 : s2);
+    const wchar_t* base = slash ? slash + 1 : lib_name;
+    if (_wcsicmp(base, L"vulkan-1.dll") == 0) {
+        fm::nvof_vk::on_module_loaded(mod);
+    }
+    return mod;
+}
+
+bool install_dxgi_hooks() {
+    if (g_nv.factory_hooked.exchange(true)) return true;
+
+    HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!dxgi) dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto fn_cf1 = dxgi ? reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+    if (!fn_cf1) {
+        FM_LOG_ERR("[NVOF] CreateDXGIFactory1 missing.");
+        return false;
+    }
+
+    ComPtr<IDXGIFactory2> f2;
+    if (FAILED(fn_cf1(IID_PPV_ARGS(&f2))) || !f2) return false;
+    void** vtbl = *reinterpret_cast<void***>(f2.Get());
+    if (!vtbl) return false;
+
+    if (vtbl[10] && MH_CreateHook(vtbl[10], reinterpret_cast<void*>(&hooked_create_sc),
+                                  reinterpret_cast<void**>(&g_nv.orig_create_sc)) == MH_OK) {
+        MH_EnableHook(vtbl[10]);
+    }
+    if (vtbl[15] && MH_CreateHook(vtbl[15], reinterpret_cast<void*>(&hooked_create_sc_hwnd),
+                                  reinterpret_cast<void**>(&g_nv.orig_create_sc_hwnd)) == MH_OK) {
+        MH_EnableHook(vtbl[15]);
+    }
+
+    HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
+    if (!d3d11) d3d11 = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (d3d11) {
+        if (void* fn = reinterpret_cast<void*>(GetProcAddress(d3d11, "D3D11CreateDevice"))) {
+            if (MH_CreateHook(fn, reinterpret_cast<void*>(&hooked_d3d11_create_dev),
+                              reinterpret_cast<void**>(&g_nv.orig_d3d11_create_dev)) == MH_OK) {
+                MH_EnableHook(fn);
+            }
+        }
+        if (void* fn = reinterpret_cast<void*>(GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain"))) {
+            if (MH_CreateHook(fn, reinterpret_cast<void*>(&hooked_d3d11_create_dev_sc),
+                              reinterpret_cast<void**>(&g_nv.orig_d3d11_create_sc)) == MH_OK) {
+                MH_EnableHook(fn);
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool initialize(const fm::config::Config& cfg, const fm::gpu::ProbeResult& gpu) {
+    g_nv.cfg = cfg;
+    g_nv.gpu = gpu;
+    QueryPerformanceFrequency(&g_nv.qpc_freq);
+
+    if (!NvofSession::runtime_available()) {
+        set_summary("nvof_runtime_unavailable");
+        return false;
+    }
+    if (!NvofSynthesizer::compile_shaders_once()) {
+        set_summary("nvof_shader_compile_failed");
+        return false;
+    }
+
+    if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
+        FM_LOG_ERR("[NVOF] MinHook initialization failed.");
+        set_summary("nvof_minhook_failed");
+        return false;
+    }
+
+    if (!install_dxgi_hooks()) {
+        set_summary("nvof_dxgi_hook_failed");
+        return false;
+    }
+
+    if (cfg.enable_vulkan) {
+        const bool want_timing = cfg.hud_enabled || (cfg.periodic_stats_seconds > 0);
+        fm::nvof_vk::initialize(want_timing);
+        HMODULE loader_mod = GetModuleHandleW(L"kernelbase.dll");
+        void* loader_fn = loader_mod ? reinterpret_cast<void*>(GetProcAddress(loader_mod, "LoadLibraryExW")) : nullptr;
+        if (!loader_fn) {
+            loader_mod = GetModuleHandleW(L"kernel32.dll");
+            loader_fn = loader_mod ? reinterpret_cast<void*>(GetProcAddress(loader_mod, "LoadLibraryExW")) : nullptr;
+        }
+        if (loader_fn &&
+            MH_CreateHook(loader_fn, reinterpret_cast<void*>(&hooked_load_library_ex_w),
+                          reinterpret_cast<void**>(&g_nv.orig_load_lib_ex_w)) == MH_OK) {
+            MH_EnableHook(loader_fn);
+        }
+    }
+
+    set_summary("nvof_ready");
+    FM_LOG_INF("[Checklist 4/6] NVOF+HLSL backend READY (Mode=%s; RTX 20 Turing / RTX 30+ compatible, DX11+DX12+Vulkan!).",
+               nvof_tier_desc());
+    return true;
+}
+
+void shutdown() {
+    fm::nvof_vk::shutdown();
+    {
+        std::lock_guard<std::mutex> lk(g_nv.sessions_mu);
+        for (auto& kv : g_nv.sessions) {
+            if (kv.second) kv.second->reset_resources();
+        }
+        g_nv.sessions.clear();
+    }
+    MH_DisableHook(MH_ALL_HOOKS);
+    MH_Uninitialize();
+}
+
+void fill_status(fm::abi::RuntimeStatus& status) {
+    status.swapchain_wrapped = (g_nv.active_confirmed.load() || fm::nvof_vk::is_active()) ? 1u : 0u;
+    status.cuda_modules_rewritten = g_nv.generated_frames.load() + fm::nvof_vk::generated_frames();
+    strncpy_s(status.state_summary, sizeof(status.state_summary), g_nv.summary, _TRUNCATE);
+}
+
+} // namespace fm::nvof

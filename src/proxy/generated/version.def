@@ -1,0 +1,16 @@
+EXPORTS
+    GetFileVersionInfoA=fm_stub_0 @1
+    GetFileVersionInfoByHandle=fm_stub_1 @2
+    GetFileVersionInfoExA=fm_stub_2 @3
+    GetFileVersionInfoExW=fm_stub_3 @4
+    GetFileVersionInfoSizeA=fm_stub_4 @5
+    GetFileVersionInfoSizeExA=fm_stub_5 @6
+    GetFileVersionInfoSizeExW=fm_stub_6 @7
+    GetFileVersionInfoSizeW=fm_stub_7 @8
+    GetFileVersionInfoW=fm_stub_8 @9
+    VerFindFileA=fm_stub_9 @10
+    VerFindFileW=fm_stub_10 @11
+    VerInstallFileA=fm_stub_11 @12
+    VerInstallFileW=fm_stub_12 @13
+    VerQueryValueA=fm_stub_13 @16
+    VerQueryValueW=fm_stub_14 @17

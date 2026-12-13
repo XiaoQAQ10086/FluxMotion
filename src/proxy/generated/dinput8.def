@@ -1,0 +1,7 @@
+EXPORTS
+    DirectInput8Create=fm_stub_0 @1
+    DllCanUnloadNow=fm_stub_1 @2
+    DllGetClassObject=fm_stub_2 @3
+    DllRegisterServer=fm_stub_3 @4
+    DllUnregisterServer=fm_stub_4 @5
+    GetdfDIJoystick=fm_stub_5 @6

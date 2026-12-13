@@ -1,0 +1,24 @@
+# Build & distribution outputs
+build/
+dist/
+*.zip
+*.7z
+
+# Visual Studio / CMake / Ninja artifacts
+.vs/
+out/
+CMakeUserPresets.json
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.idb
+*.tlog
+*.log
+
+# Runtime logs & local scratch
+fluxmotion/logs/
+logs/
+.DS_Store
+Thumbs.db
