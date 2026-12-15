@@ -45,8 +45,8 @@ struct Config {
     std::string nvpresent_path;
     bool enable_vulkan = true;
     int overlay_telemetry = 1;
-    int force_triple_buffering = 1;
-    int max_frame_latency = 3;
+    int force_triple_buffering = 0;
+    int max_frame_latency = 0;
     float flow_divisor = 0.0f;
     int attn_prune = 0;
     bool trace_cuda_submissions = false;
@@ -77,11 +77,11 @@ struct Config {
     }
 
     [[nodiscard]] bool effective_triple_buffering() const noexcept {
-        return true;
+        return false;
     }
 
     [[nodiscard]] int effective_max_frame_latency() const noexcept {
-        return 3;
+        return 0;
     }
 
     [[nodiscard]] float effective_flow_divisor(QualityMode /*active_mode*/) const noexcept {

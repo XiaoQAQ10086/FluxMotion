@@ -771,6 +771,7 @@ VkResult WINAPI hooked_vkCreateSwapchainKHR(void* device, const VkSwapchainCreat
 
     VkResult rc = dv->create_sc_fn(device, eff, pAllocator, pSwapchain);
     if (rc != kVkSuccess && eff != pCreateInfo) {
+        eff = pCreateInfo;
         rc = dv->create_sc_fn(device, pCreateInfo, pAllocator, pSwapchain);
     }
     if (rc == kVkSuccess && pSwapchain && *pSwapchain && pCreateInfo && dv->get_sc_images_fn) {
@@ -883,8 +884,8 @@ VkResult WINAPI hooked_vkQueuePresentKHR(void* queue, const VkPresentInfoKHR* pP
                         if (final_rc == kVkSuccess || final_rc == kVkSuboptimalKhr) {
                             // 4. Acquire next WSI image -> copy original t=1.0 back -> Present
                             std::uint32_t idx1 = 0;
-                            if (dv->acq_img_fn(dv->dev, sc_rec->sc, ~0ULL, sc_rec->sem_acq, 0, &idx1) == kVkSuccess &&
-                                idx1 < sc_rec->images.size()) {
+                            const VkResult acq_rc = dv->acq_img_fn(dv->dev, sc_rec->sc, ~0ULL, sc_rec->sem_acq, 0, &idx1);
+                            if (acq_rc == kVkSuccess && idx1 < sc_rec->images.size()) {
                                 record_copy_cmd(dv, sc_rec->cmd_bufs[2], sc_rec->vk_in_img, 8u /*GENERAL*/,
                                                 sc_rec->images[idx1], 0u /*UNDEFINED*/, 1000001002u,
                                                 sc_rec->width, sc_rec->height);
@@ -901,7 +902,8 @@ VkResult WINAPI hooked_vkQueuePresentKHR(void* queue, const VkPresentInfoKHR* pP
                                     FM_LOG_ERR("[NVOF-Vk] si3 submit failed.");
                                 }
                             } else {
-                                FM_LOG_ERR("[NVOF-Vk] acq_img_fn failed on real frame.");
+                                FM_LOG_ERR("[NVOF-Vk] acq_img_fn failed on real frame rc=%d.", acq_rc);
+                                if (acq_rc < 0) final_rc = acq_rc;
                                 handled = true; // Swapchain out of date or resizing; return cleanly
                             }
                         } else {

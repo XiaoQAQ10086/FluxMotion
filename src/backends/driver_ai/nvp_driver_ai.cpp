@@ -578,7 +578,7 @@ bool prepare_loaded_nvpresent(HMODULE mod, bool call_init_d3d) {
         std::string kernel_names;
 
         for (const auto& sec : pe.sections) {
-            if (sec.is_executable()) continue;
+            if (sec.is_executable() || sec.virtual_address >= pe.size_of_image) continue;
             const std::size_t span = std::min<std::size_t>(sec.virtual_size, pe.size_of_image - sec.virtual_address);
             if (span < 32) continue;
             std::byte* sec_ptr = rw_base + sec.virtual_address;
@@ -772,7 +772,7 @@ bool prepare_loaded_nvpresent(HMODULE mod, bool call_init_d3d) {
 
     g_state.nvp_ready = true;
     set_summary("driver_ai_ready");
-    if (g_state.nvp_d3d_inited.load()) {
+    if (g_state.nvp_d3d_inited.load() || cfg_ptr[0] != std::byte{0}) {
         arm_post_nvp_swapchain_observers();
     }
     FM_LOG_INF("[DriverAI] Driver AI activation complete (ready for SwapChain creation).");
@@ -957,16 +957,6 @@ void arm_post_nvp_swapchain_observers() {
 // ============================================================================
 // Present / Present1 Hooks (Separate NvPresent64 vs raw DXGI vtables)
 // ============================================================================
-inline UINT maybe_apply_tearing_present_flags(UINT sync_interval, UINT flags) noexcept {
-    if (g_state.cfg.d3d11_allow_tearing &&
-        sync_interval == 0 &&
-        g_state.primary_tearing_cap.load(std::memory_order_relaxed) &&
-        (flags & DXGI_PRESENT_TEST) == 0) {
-        return flags | DXGI_PRESENT_ALLOW_TEARING;
-    }
-    return flags;
-}
-
 inline void record_present_qpc(const LARGE_INTEGER& t0, const LARGE_INTEGER& t1) noexcept {
     if (g_state.qpc_freq.QuadPart <= 0) return;
     const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
@@ -980,11 +970,10 @@ HRESULT WINAPI hooked_nvp_present(IDXGISwapChain* sc, UINT sync_interval, UINT f
         return g_state.orig_nvp_present(sc, sync_interval, flags);
     }
     ScopedFlag guard(t_in_present_hook);
-    const UINT eff_flags = maybe_apply_tearing_present_flags(sync_interval, flags);
 
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    const HRESULT hr = g_state.orig_nvp_present(sc, sync_interval, eff_flags);
+    const HRESULT hr = g_state.orig_nvp_present(sc, sync_interval, flags);
     QueryPerformanceCounter(&t1);
 
     if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0) {
@@ -999,11 +988,10 @@ HRESULT WINAPI hooked_nvp_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT
         return g_state.orig_nvp_present1(sc, sync_interval, flags, params);
     }
     ScopedFlag guard(t_in_present_hook);
-    const UINT eff_flags = maybe_apply_tearing_present_flags(sync_interval, flags);
 
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    const HRESULT hr = g_state.orig_nvp_present1(sc, sync_interval, eff_flags, params);
+    const HRESULT hr = g_state.orig_nvp_present1(sc, sync_interval, flags, params);
     QueryPerformanceCounter(&t1);
 
     if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0) {
@@ -1091,12 +1079,10 @@ void arm_present_hooks_for_swapchain(IDXGISwapChain* sc, bool is_nvp_wrapper) {
     if (!vtbl) return;
 
     const bool need_timing = g_state.cfg.hud_enabled || (g_state.cfg.periodic_stats_seconds > 0);
-    const bool want_tearing = g_state.cfg.d3d11_allow_tearing &&
-                              g_state.primary_tearing_cap.load(std::memory_order_relaxed);
 
     if (is_nvp_wrapper) {
-        // Pure zero-overhead escape hatch when HUD=0, Stats=0, and tearing injection isn't needed
-        if (!need_timing && !want_tearing) return;
+        // Zero-overhead escape hatch when HUD=0 and Stats=0
+        if (!need_timing) return;
         if (vtbl[8] && !g_state.nvp_present_hooked.exchange(true)) {
             if (MH_CreateHook(vtbl[8], reinterpret_cast<void*>(&hooked_nvp_present),
                               reinterpret_cast<void**>(&g_state.orig_nvp_present)) == MH_OK) {
@@ -1384,7 +1370,8 @@ bool initialize(const fm::config::Config& cfg, const fm::gpu::ProbeResult& gpu) 
     g_state.gpu = gpu;
     QueryPerformanceFrequency(&g_state.qpc_freq);
 
-    if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
+    const MH_STATUS mh_st = MH_Initialize();
+    if (mh_st != MH_OK && mh_st != MH_ERROR_ALREADY_INITIALIZED) {
         FM_LOG_ERR("[DriverAI] MinHook initialization failed.");
         set_summary("minhook_init_failed");
         return false;

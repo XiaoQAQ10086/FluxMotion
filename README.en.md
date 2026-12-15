@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#prerequisites--system-requirements)
-[![Version: v0.1.0-preview](https://img.shields.io/badge/Version-v0.1.0--preview-orange.svg)](#compatibility--project-status)
+[![Version: v0.1.1-preview](https://img.shields.io/badge/Version-v0.1.1--preview-orange.svg)](#compatibility--project-status)
 
 </div>
 
@@ -52,7 +52,7 @@ Ensure the target system satisfies all mandatory prerequisites before deployment
 - **Zero-Restart In-Memory Activation**: Leaves persistent NVIDIA DRS profiles untouched and initializes `NVP_Init_D3D` / `NVP_Init_Vulkan` directly inside the target process, avoiding secondary relaunch rejections from Steam, Epic, or anti-tamper launchers.
 - **64-bit Graphics API Coverage**:
   - **DirectX 12**: Native `NvPresent64` swapchain wrapping and cross-queue GPU fence synchronization.
-  - **DirectX 11**: Automatic Flip-Model triple-buffer promotion (`BufferCount 2 -> 3`) and frame latency tuning; legacy `BitBlt` (`DISCARD` / `SEQUENTIAL`) swapchains are bridged to D3D12 via a zero-CPU-stall `D3D11Bridge` (`D3D11.4 <-> D3D12` shared fence).
+  - **DirectX 11**: Preserves native game buffer counts and frame latency settings on Flip-Model swapchains without forcing extra buffering; legacy `BitBlt` (`DISCARD` / `SEQUENTIAL`) swapchains are bridged to D3D12 via a zero-CPU-stall `D3D11Bridge` (`D3D11.4 <-> D3D12` shared fence).
   - **Vulkan**: `DriverAI` integrates into NVIDIA's official `VK_LAYER_NV_present` layer chain via `nvoglv64.dll`; `NVOF` bridges Vulkan swapchains to D3D11 with zero-copy external Win32 shared textures and timeline semaphores.
 - **Hardened Early-Load Capture**: Hooks `kernelbase.dll!LoadLibraryExW`, `D3D11CreateDevice`, and `CreateDXGIFactory*` so dynamically loaded graphics libraries are reliably intercepted.
 - **RTX 20 Anti-Ghosting Synthesis Pipeline (v0.1.0 Preview)**: Incorporates a 5-tap neighborhood static HUD/text/crosshair lock, 12px multi-scale repetitive-texture alias repair, one-sided disocclusion snapping, thin-foreground contrast protection, and immediate OFA queue flushing.
@@ -128,7 +128,7 @@ Logs are written to `<Game Directory>\fluxmotion\logs\fluxmotion_<executable>.lo
 
 ### Prerequisites
 - Windows 10 / 11 x64
-- **Visual Studio 2022** (BuildTools or IDE) with Desktop C++ x64 workload and Windows 10/11 SDK
+- **Visual Studio 2022 / 18+** (BuildTools or IDE) with Desktop C++ x64 workload and Windows 10/11 SDK
 - CMake (>= 3.25) and Ninja
 
 ### Build, Verify, and Stage

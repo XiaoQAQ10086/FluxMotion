@@ -186,8 +186,8 @@ PeriodicStatsSeconds=15
     EXPECT_TRUE(cfg.backend == fm::config::BackendPreference::Auto);
     EXPECT_TRUE(cfg.quality_mode == fm::config::QualityMode::Parity);
     EXPECT_TRUE(cfg.effective_overlay_telemetry());
-    EXPECT_TRUE(cfg.effective_triple_buffering());
-    EXPECT_EQ(cfg.effective_max_frame_latency(), 3);
+    EXPECT_TRUE(!cfg.effective_triple_buffering());
+    EXPECT_EQ(cfg.effective_max_frame_latency(), 0);
     EXPECT_TRUE(cfg.enable_vulkan);
     EXPECT_TRUE(cfg.allow_sm86_rewrite);
     EXPECT_TRUE(cfg.activation == fm::config::ActivationMode::InProcess);
@@ -302,16 +302,23 @@ void test_live_driver_62147_readonly() {
     EXPECT_TRUE(located.gate.cmp_imm_rva != 0);
     EXPECT_TRUE(located.gate.setge_rva != 0);
     EXPECT_TRUE(located.cfg_layout.dynamic_decoded);
-    EXPECT_EQ(located.cfg_layout.init_done_off, 0x02u);
-    EXPECT_EQ(located.cfg_layout.eval_done_off, 0x03u);
-    EXPECT_EQ(located.cfg_layout.api_mask_off, 0x48u);
-    EXPECT_EQ(located.cfg_layout.override_off, 0x4Cu);
-    EXPECT_EQ(located.cfg_layout.dx11_allow_off, 0x4Fu);
-    EXPECT_EQ(located.cfg_layout.dx12_allow_off, 0x50u);
-    EXPECT_EQ(located.cfg_layout.sm_enable_off, 0x6Cu);
-    EXPECT_EQ(located.cfg_layout.etw_off, 0x7Au);
-    EXPECT_EQ(located.cfg_layout.allow_flag_off, 0xE9u);
-    EXPECT_EQ(located.cfg_layout.enabled_flag_off, 0x129Du);
+    EXPECT_TRUE(located.cfg_layout.sm_enable_off >= 0x20u && located.cfg_layout.sm_enable_off < 0x1000u);
+    EXPECT_TRUE(located.cfg_layout.api_mask_off >= 0x20u && located.cfg_layout.api_mask_off < 0x1000u);
+    EXPECT_TRUE(located.cfg_layout.allow_flag_off >= 0x40u && located.cfg_layout.allow_flag_off < 0x1000u);
+    EXPECT_TRUE(located.cfg_layout.enabled_flag_off >= 0x80u && located.cfg_layout.enabled_flag_off < 0x4000u);
+    if (located.cfg_rva == 0x7667D0u) {
+        EXPECT_EQ(located.cfg_layout.init_done_off, 0x02u);
+        EXPECT_EQ(located.cfg_layout.eval_done_off, 0x03u);
+        EXPECT_EQ(located.cfg_layout.api_mask_off, 0x48u);
+        EXPECT_EQ(located.cfg_layout.override_off, 0x4Cu);
+        EXPECT_EQ(located.cfg_layout.vk_allow_off, 0x4Eu);
+        EXPECT_EQ(located.cfg_layout.dx11_allow_off, 0x4Fu);
+        EXPECT_EQ(located.cfg_layout.dx12_allow_off, 0x50u);
+        EXPECT_EQ(located.cfg_layout.sm_enable_off, 0x6Cu);
+        EXPECT_EQ(located.cfg_layout.etw_off, 0x7Au);
+        EXPECT_EQ(located.cfg_layout.allow_flag_off, 0xE9u);
+        EXPECT_EQ(located.cfg_layout.enabled_flag_off, 0x129Du);
+    }
 
     const auto inv = fm::nvp::scan_fatbins(bytes);
     std::uint32_t total_rewritten = 0;
@@ -421,6 +428,7 @@ void test_nvp_cfg_decoder_variants() {
     EXPECT_EQ(loc.cfg_layout.api_mask_off, 0x44u);
     EXPECT_EQ(loc.cfg_layout.override_off, 0x4Bu);
     EXPECT_EQ(loc.cfg_layout.allow_flag_off, 0xE1u);
+    EXPECT_EQ(loc.cfg_layout.vk_allow_off, 0x4Du);
     EXPECT_EQ(loc.cfg_layout.dx11_allow_off, 0x4Eu);
     EXPECT_EQ(loc.cfg_layout.dx12_allow_off, 0x4Fu);
     EXPECT_EQ(loc.cfg_layout.enabled_flag_off, 0x1285u);

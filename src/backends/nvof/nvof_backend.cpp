@@ -601,17 +601,8 @@ inline bool is_flip_effect(DXGI_SWAP_EFFECT se) noexcept {
 }
 
 void maybe_tune_d3d11_frame_latency(IUnknown* dev) noexcept {
-    if (!dev || !g_nv.cfg.effective_triple_buffering()) return;
-    ComPtr<IDXGIDevice1> d1;
-    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d1))) && d1) {
-        const UINT target = static_cast<UINT>(g_nv.cfg.effective_max_frame_latency());
-        UINT cur = 0;
-        if (FAILED(d1->GetMaximumFrameLatency(&cur)) || cur < target) {
-            if (SUCCEEDED(d1->SetMaximumFrameLatency(target))) {
-                FM_LOG_INF("[NVOF] Tuned IDXGIDevice1::SetMaximumFrameLatency(%u).", target);
-            }
-        }
-    }
+    // Preserve the game's native MaximumFrameLatency on NVOF to avoid adding input lag.
+    (void)dev;
 }
 
 void attach_swapchain(IDXGISwapChain* sc, IUnknown* dev_or_queue) {
@@ -659,9 +650,10 @@ HRESULT WINAPI hooked_create_sc(IDXGIFactory* self, IUnknown* dev,
     DXGI_SWAP_CHAIN_DESC mod{};
     bool promoted = false;
     ComPtr<ID3D11Device> d11;
-    if (desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
+    if (desc && !t_in_nvof_internal &&
         desc->BufferDesc.Width >= 320 && desc->BufferDesc.Height >= 240 &&
         is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
+        (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0 &&
         dev && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d11)))) {
         mod = *desc;
         mod.BufferCount = 3;
@@ -690,9 +682,10 @@ HRESULT WINAPI hooked_create_sc_hwnd(IDXGIFactory2* self, IUnknown* dev, HWND hw
     DXGI_SWAP_CHAIN_DESC1 mod{};
     bool promoted = false;
     ComPtr<ID3D11Device> d11;
-    if (desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
+    if (desc && !t_in_nvof_internal &&
         desc->Width >= 320 && desc->Height >= 240 &&
         is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
+        (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0 &&
         dev && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&d11)))) {
         mod = *desc;
         mod.BufferCount = 3;
@@ -733,9 +726,10 @@ HRESULT WINAPI hooked_d3d11_create_dev_sc(
     ID3D11Device** pp_dev, D3D_FEATURE_LEVEL* out_level, ID3D11DeviceContext** pp_ctx) {
     DXGI_SWAP_CHAIN_DESC mod{};
     bool promoted = false;
-    if (sc_desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
+    if (sc_desc && !t_in_nvof_internal &&
         sc_desc->BufferDesc.Width >= 320 && sc_desc->BufferDesc.Height >= 240 &&
-        is_flip_effect(sc_desc->SwapEffect) && sc_desc->BufferCount == 2) {
+        is_flip_effect(sc_desc->SwapEffect) && sc_desc->BufferCount == 2 &&
+        (sc_desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
         mod = *sc_desc;
         mod.BufferCount = 3;
         promoted = true;
@@ -834,7 +828,8 @@ bool initialize(const fm::config::Config& cfg, const fm::gpu::ProbeResult& gpu) 
         return false;
     }
 
-    if (MH_Initialize() != MH_OK && MH_Initialize() != MH_ERROR_ALREADY_INITIALIZED) {
+    const MH_STATUS mh_st = MH_Initialize();
+    if (mh_st != MH_OK && mh_st != MH_ERROR_ALREADY_INITIALIZED) {
         FM_LOG_ERR("[NVOF] MinHook initialization failed.");
         set_summary("nvof_minhook_failed");
         return false;

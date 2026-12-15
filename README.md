@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#前置条件与运行要求)
-[![Version: v0.1.0-preview](https://img.shields.io/badge/Version-v0.1.0--preview-orange.svg)](#支持矩阵与项目状态)
+[![Version: v0.1.1-preview](https://img.shields.io/badge/Version-v0.1.1--preview-orange.svg)](#支持矩阵与项目状态)
 
 </div>
 
@@ -52,7 +52,7 @@
 - **零重启纯内存激活**：不写入或篡改全局/单游戏 NVIDIA DRS 配置，直接在进程内存内执行驱动初始化与结构适配，避免传统自重启代理引发的 Steam / Epic / 启动器进程追踪中断问题。
 - **全现代 64 位 API 接管**：
   - **DirectX 12**：原生接入 `NvPresent64` 交换链包装与 GPU 跨队列围栏同步。
-  - **DirectX 11**：自动对 Flip-Model 交换链执行三缓冲提升（`BufferCount 2 -> 3`）及队列延迟调优；对传统 `BitBlt`（`DISCARD` / `SEQUENTIAL`）交换链通过基于 `D3D11.4 <-> D3D12` 共享围栏的 `D3D11Bridge` 零阻塞桥接。
+  - **DirectX 11**：Flip-Model 交换链默认保留游戏原生缓冲数与低延迟队列设置，不额外注入强制三缓冲或延迟参数；对传统 `BitBlt`（`DISCARD` / `SEQUENTIAL`）交换链通过基于 `D3D11.4 <-> D3D12` 共享围栏的 `D3D11Bridge` 零阻塞桥接。
   - **Vulkan**：`DriverAI` 通过拦截 `nvoglv64.dll` 官方 `VK_LAYER_NV_present` 层链接入；`NVOF` 通过 `Vulkan <-> D3D11` Win32 外部共享纹理与时间线信号量（Timeline Semaphore）实现显存零拷贝互通。
 - **防漏拦截启动机制**：通过 `kernelbase.dll!LoadLibraryExW`、`D3D11CreateDevice` 及 `CreateDXGIFactory*` 捕获动态加载与延迟初始化的图形库，防止快速启动游戏漏接。
 - **RTX 20 抗鬼影管线优化（v0.1.0 预览版内置）**：在 HLSL 合成阶段引入 5 点邻域静态 HUD/文字/准星锁定、12px 多尺度重复纹理防撕裂修正、单侧遮挡边缘吸附及细物体对比度保护，并支持 OFA 硬件队列即时提交。
@@ -131,7 +131,7 @@ PeriodicStatsSeconds=10
 
 ### 构建环境
 - Windows 10 / 11 x64
-- **Visual Studio 2022**（BuildTools 或 IDE，需安装 C++ x64 桌面开发工具链及 Windows 10/11 SDK）
+- **Visual Studio 2022 / 18+**（BuildTools 或 IDE，需安装 C++ x64 桌面开发工具链及 Windows 10/11 SDK）
 - CMake（>= 3.25）与 Ninja
 
 ### 一键构建与校验

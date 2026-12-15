@@ -306,6 +306,63 @@ inline LocatedTargets locate_targets(std::span<const std::byte> data, bool is_ma
         if (calls.size() >= 3) decode_byte_getter(calls[2], out.cfg_layout.dx11_allow_off);
         if (calls.size() >= 4) decode_byte_getter(calls[3], out.cfg_layout.dx12_allow_off);
 
+        // Decode vk_allow_off dynamically from NVP_Init_Vulkan's first callee (checks `cmp edx, 2` -> `movzx reg, [reg+vk_allow_off]`),
+        // with contiguous struct fallback when dx11/dx12 offsets shifted together.
+        bool vk_decoded = false;
+        if (out.init_vulkan_rva != 0) {
+            const auto vk_off = rva_to_offset(pe, out.init_vulkan_rva, is_mapped_image);
+            if (vk_off && detail::range_ok(*vk_off, 64, data.size())) {
+                const std::byte* vk_code = data.data() + *vk_off;
+                for (std::size_t i = 0; i + 5 <= 64; ++i) {
+                    if (vk_code[i] == std::byte{0xE8}) {
+                        const auto rel = detail::read_le<std::int32_t>(vk_code + i + 1);
+                        const std::int64_t dst = std::int64_t(out.init_vulkan_rva) + std::int64_t(i + 5) + rel;
+                        if (dst > 0 && dst < std::int64_t(pe.size_of_image) &&
+                            rva_in_executable_section(pe, static_cast<std::uint32_t>(dst))) {
+                            const auto sub_off = rva_to_offset(pe, static_cast<std::uint32_t>(dst), is_mapped_image);
+                            if (sub_off && detail::range_ok(*sub_off, 96, data.size())) {
+                                const std::byte* sp = data.data() + *sub_off;
+                                for (std::size_t j = 0; j + 16 <= 96; ++j) {
+                                    // Match `cmp edx, 2` (83 FA 02) followed within 16 bytes by `movzx reg, byte ptr [reg+disp]`
+                                    if (sp[j] == std::byte{0x83} && sp[j + 1] == std::byte{0xFA} && sp[j + 2] == std::byte{0x02}) {
+                                        for (std::size_t k = j + 3; k + 7 <= std::min<std::size_t>(96, j + 20); ++k) {
+                                            const auto m0 = std::to_integer<std::uint8_t>(sp[k]);
+                                            const auto m1 = std::to_integer<std::uint8_t>(sp[k + 1]);
+                                            const auto m2 = std::to_integer<std::uint8_t>(sp[k + 2]);
+                                            if (m0 == 0x0F && m1 == 0xB6 && (m2 & 0x07) != 4) {
+                                                if ((m2 & 0xC0) == 0x40) {
+                                                    const auto d = std::to_integer<std::uint8_t>(sp[k + 3]);
+                                                    if (d >= 0x20u && d < 0xF0u) {
+                                                        out.cfg_layout.vk_allow_off = d;
+                                                        vk_decoded = true;
+                                                        break;
+                                                    }
+                                                } else if ((m2 & 0xC0) == 0x80) {
+                                                    const auto d = detail::read_le<std::uint32_t>(sp + k + 3);
+                                                    if (d >= 0x20u && d < 0x4000u) {
+                                                        out.cfg_layout.vk_allow_off = d;
+                                                        vk_decoded = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (vk_decoded) break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (!vk_decoded && out.cfg_layout.dx11_allow_off != 0x4Fu &&
+            out.cfg_layout.dx11_allow_off > 0 &&
+            out.cfg_layout.dx12_allow_off == out.cfg_layout.dx11_allow_off + 1u) {
+            out.cfg_layout.vk_allow_off = out.cfg_layout.dx11_allow_off - 1u;
+        }
+
         // Decode is_enabled (call #2): find `lea reg, [rcx + disp32]`, `cmp [rcx + disp32], 0`,
         // `movzx eax, [rcx + disp32]`, or `mov al, [rcx + disp32]`
         if (calls.size() >= 2) {
