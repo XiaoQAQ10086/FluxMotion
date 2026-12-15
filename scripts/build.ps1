@@ -96,26 +96,20 @@ foreach ($alt in @("winmm.dll", "dbghelp.dll", "dinput8.dll", "dxgi.dll", "FluxM
     Copy-Item (Join-Path $BuildDir "bin\proxies\$alt") (Join-Path $DistDir "alternatives\$alt")
 }
 
-# Build incremental-update manifest.json & flat GitHub Release assets
+# Build embedded manifest.json & single GitHub Release ZIP archive
 if ($Config -eq "Release") {
     if (Test-Path $AssetDir) { Remove-Item -Recurse -Force $AssetDir }
     New-Item -ItemType Directory -Force -Path $AssetDir | Out-Null
 
-    $zipName = "FluxMotion-$ReleaseTag-win64.zip"
-    $zipPath = Join-Path $AssetDir $zipName
-    Compress-Archive -Path (Join-Path $DistDir "*") -DestinationPath $zipPath -Force
-    $zipInfo = Get-Item $zipPath
-    $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
-
     $fileSpecs = @(
-        @{ rel = "fluxmotion/fluxmotion_core.dll"; asset = "fluxmotion_core.dll"; role = "core";          required = $true;  preserve = $false },
-        @{ rel = "version.dll";                    asset = "version.dll";         role = "proxy_default"; required = $false; preserve = $false },
-        @{ rel = "fluxmotion.ini";                 asset = "fluxmotion.ini";      role = "config";        required = $false; preserve = $true  },
-        @{ rel = "alternatives/winmm.dll";         asset = "winmm.dll";           role = "proxy_alt";     required = $false; preserve = $false },
-        @{ rel = "alternatives/dxgi.dll";          asset = "dxgi.dll";            role = "proxy_alt";     required = $false; preserve = $false },
-        @{ rel = "alternatives/dbghelp.dll";       asset = "dbghelp.dll";         role = "proxy_alt";     required = $false; preserve = $false },
-        @{ rel = "alternatives/dinput8.dll";       asset = "dinput8.dll";         role = "proxy_alt";     required = $false; preserve = $false },
-        @{ rel = "alternatives/FluxMotion.asi";    asset = "FluxMotion.asi";      role = "proxy_asi";     required = $false; preserve = $false }
+        @{ rel = "fluxmotion/fluxmotion_core.dll"; role = "core";          required = $true;  preserve = $false },
+        @{ rel = "version.dll";                    role = "proxy_default"; required = $false; preserve = $false },
+        @{ rel = "fluxmotion.ini";                 role = "config";        required = $false; preserve = $true  },
+        @{ rel = "alternatives/winmm.dll";         role = "proxy_alt";     required = $false; preserve = $false },
+        @{ rel = "alternatives/dxgi.dll";          role = "proxy_alt";     required = $false; preserve = $false },
+        @{ rel = "alternatives/dbghelp.dll";       role = "proxy_alt";     required = $false; preserve = $false },
+        @{ rel = "alternatives/dinput8.dll";       role = "proxy_alt";     required = $false; preserve = $false },
+        @{ rel = "alternatives/FluxMotion.asi";    role = "proxy_asi";     required = $false; preserve = $false }
     )
 
     $manifestFiles = @()
@@ -123,10 +117,8 @@ if ($Config -eq "Release") {
         $srcFile = Join-Path $DistDir ($spec.rel -replace '/', '\')
         $fi = Get-Item $srcFile
         $sha = (Get-FileHash -Algorithm SHA256 -Path $srcFile).Hash.ToLowerInvariant()
-        Copy-Item $srcFile (Join-Path $AssetDir $spec.asset) -Force
         $manifestFiles += [ordered]@{
             path                 = $spec.rel
-            asset                = $spec.asset
             role                 = $spec.role
             required             = $spec.required
             preserve_user_config = $spec.preserve
@@ -135,6 +127,7 @@ if ($Config -eq "Release") {
         }
     }
 
+    $zipName = "FluxMotion-$ReleaseTag-win64.zip"
     $manifestObj = [ordered]@{
         schema_version = 1
         project        = "FluxMotion"
@@ -142,18 +135,16 @@ if ($Config -eq "Release") {
         version        = ($ReleaseTag -replace '^v', '')
         tag            = $ReleaseTag
         generated_utc  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        full_archive   = [ordered]@{
-            asset  = $zipName
-            size   = $zipInfo.Length
-            sha256 = $zipHash
-        }
+        archive        = $zipName
         files          = $manifestFiles
     }
 
     $manifestJson = $manifestObj | ConvertTo-Json -Depth 6
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText((Join-Path $DistDir "manifest.json"), $manifestJson, $utf8NoBom)
-    [System.IO.File]::WriteAllText((Join-Path $AssetDir "manifest.json"), $manifestJson, $utf8NoBom)
+
+    $zipPath = Join-Path $AssetDir $zipName
+    Compress-Archive -Path (Join-Path $DistDir "*") -DestinationPath $zipPath -Force
 }
 
 Write-Host "`n[FluxMotion] SUCCESS! Ready-to-test package staged at:" -ForegroundColor Green
@@ -162,7 +153,7 @@ Get-ChildItem $DistDir -Recurse -File | ForEach-Object {
     Write-Host ("  {0,-40} {1,10:N0} B" -f $_.FullName.Replace($DistDir + '\', ''), $_.Length)
 }
 if ($Config -eq "Release" -and (Test-Path $AssetDir)) {
-    Write-Host "`n[FluxMotion] Release & incremental-update assets staged at:" -ForegroundColor Green
+    Write-Host "`n[FluxMotion] Release archive staged at:" -ForegroundColor Green
     Write-Host "  $AssetDir" -ForegroundColor Green
     Get-ChildItem $AssetDir -File | ForEach-Object {
         Write-Host ("  {0,-40} {1,10:N0} B" -f $_.Name, $_.Length)
