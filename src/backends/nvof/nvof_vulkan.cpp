@@ -425,6 +425,7 @@ struct SwapchainRecord {
     ComPtr<ID3D11DeviceContext4> ctx11_4;
     ComPtr<ID3D11Texture2D> shared_in11;
     ComPtr<ID3D11Texture2D> shared_out11;
+    ComPtr<ID3D11RenderTargetView> shared_out11_rtv;
     ComPtr<ID3D11Fence> shared_fence11;
     std::uint64_t fence_val = 0;
 
@@ -452,6 +453,7 @@ struct SwapchainRecord {
 };
 
 struct VkNvofState {
+    fm::config::Config cfg;
     bool timing_enabled = false;
     LARGE_INTEGER qpc_freq{};
     std::atomic_bool hooked{false};
@@ -511,6 +513,7 @@ void SwapchainRecord::cleanup() noexcept {
     cmd_bufs[0] = cmd_bufs[1] = cmd_bufs[2] = nullptr;
 
     shared_fence11.Reset();
+    shared_out11_rtv.Reset();
     shared_out11.Reset();
     shared_in11.Reset();
     ctx11_4.Reset();
@@ -696,7 +699,17 @@ bool SwapchainRecord::init_interop() noexcept {
         return false;
     }
 
-    if (!synth.initialize(d11.Get(), ctx11.Get(), width, height, dxgi_format, 0)) {
+    D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+    rtvd.Format = dxgi_format;
+    rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    if (FAILED(d11->CreateRenderTargetView(shared_out11.Get(), &rtvd, &shared_out11_rtv))) {
+        cleanup();
+        failed = true;
+        return false;
+    }
+
+    const fm::nvof::NvofProfile profile = fm::nvof::choose_initial_profile(g_vk.cfg, width, height);
+    if (!synth.initialize(d11.Get(), ctx11.Get(), width, height, dxgi_format, profile)) {
         cleanup();
         failed = true;
         return false;
@@ -859,11 +872,11 @@ VkResult WINAPI hooked_vkQueuePresentKHR(void* queue, const VkPresentInfoKHR* pP
                               1u, &sc_rec->cmd_bufs[0],
                               1u, &sc_rec->vk_timeline_sem };
             if (dv->queue_submit_fn(queue, 1u, &si1, 0) == kVkSuccess) {
-                // 2. GPU wait on D3D11 -> NVOF synthesize midpoint -> signal val_d3d_done
+                // 2. GPU wait on D3D11 -> NVOF synthesize midpoint directly into shared_out11_rtv -> signal val_d3d_done
                 sc_rec->ctx11_4->Wait(sc_rec->shared_fence11.Get(), val_vk_done);
-                const bool gen = sc_rec->synth.process_frame(sc_rec->shared_in11.Get());
+                const bool gen = sc_rec->synth.process_frame(sc_rec->shared_in11.Get(),
+                                                             sc_rec->shared_out11_rtv.Get());
                 if (gen) {
-                    sc_rec->ctx11->CopyResource(sc_rec->shared_out11.Get(), sc_rec->synth.generated_texture());
                     const std::uint64_t val_d3d_done = ++sc_rec->fence_val;
                     sc_rec->ctx11_4->Signal(sc_rec->shared_fence11.Get(), val_d3d_done);
                     sc_rec->ctx11->Flush();
@@ -1144,7 +1157,8 @@ PfnVkVoid WINAPI hooked_vkGetInstanceProcAddr(void* instance, const char* name) 
 
 } // namespace
 
-void initialize(bool enable_present_timing) {
+void initialize(bool enable_present_timing, const fm::config::Config& cfg) {
+    g_vk.cfg = cfg;
     g_vk.timing_enabled = enable_present_timing;
     QueryPerformanceFrequency(&g_vk.qpc_freq);
     if (HMODULE vk = GetModuleHandleW(L"vulkan-1.dll")) {

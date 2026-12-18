@@ -12,25 +12,57 @@ namespace fm::config {
 
 enum class BackendPreference { Auto, DriverAI, NVOF };
 enum class ActivationMode { InProcess, Passive };
-enum class QualityMode { Parity, Balanced, Performance, UltraPerformance };
+enum class QualityMode { Auto, Parity, Balanced, Performance, UltraPerformance };
+enum class NvofFlowResolution { Auto, Full, Half };
+enum class NvofFlowQuality { Auto, Slow, Medium, Fast };
+
+inline const char* backend_pref_name(BackendPreference b) noexcept {
+    switch (b) {
+    case BackendPreference::Auto:     return "Auto";
+    case BackendPreference::DriverAI: return "DriverAI";
+    case BackendPreference::NVOF:     return "NVOF";
+    default:                          return "Auto";
+    }
+}
 
 inline const char* quality_mode_name(QualityMode m) noexcept {
     switch (m) {
-    case QualityMode::Parity:           return "Parity";
+    case QualityMode::Auto:             return "Auto";
+    case QualityMode::Parity:           return "Quality";
     case QualityMode::Balanced:         return "Balanced";
     case QualityMode::Performance:      return "Performance";
     case QualityMode::UltraPerformance: return "UltraPerformance";
-    default:                            return "Parity";
+    default:                            return "Auto";
     }
 }
 
 inline const char* quality_mode_short(QualityMode m) noexcept {
     switch (m) {
-    case QualityMode::Parity:           return "Parity";
-    case QualityMode::Balanced:         return "Bal75%";
-    case QualityMode::Performance:      return "Perf63%";
-    case QualityMode::UltraPerformance: return "Ultra50%";
-    default:                            return "Parity";
+    case QualityMode::Auto:             return "Auto";
+    case QualityMode::Parity:           return "Qual";
+    case QualityMode::Balanced:         return "Bal";
+    case QualityMode::Performance:      return "Perf";
+    case QualityMode::UltraPerformance: return "Ultra";
+    default:                            return "Auto";
+    }
+}
+
+inline const char* nvof_flow_res_name(NvofFlowResolution r) noexcept {
+    switch (r) {
+    case NvofFlowResolution::Auto: return "Auto";
+    case NvofFlowResolution::Full: return "Full";
+    case NvofFlowResolution::Half: return "Half";
+    default:                       return "Auto";
+    }
+}
+
+inline const char* nvof_flow_quality_name(NvofFlowQuality q) noexcept {
+    switch (q) {
+    case NvofFlowQuality::Auto:   return "Auto";
+    case NvofFlowQuality::Slow:   return "Slow";
+    case NvofFlowQuality::Medium: return "Medium";
+    case NvofFlowQuality::Fast:   return "Fast";
+    default:                      return "Auto";
     }
 }
 
@@ -38,18 +70,23 @@ struct Config {
     bool enabled = true;
     BackendPreference backend = BackendPreference::Auto;
 
-    // Locked v0.5.0 defaults: 100% Parity AI quality + zero-quality-loss speedups
-    QualityMode quality_mode = QualityMode::Parity;
+    // Performance / Quality preset (Auto = smart adaptive per GPU & resolution)
+    QualityMode quality_mode = QualityMode::Auto;
     bool allow_sm86_rewrite = true;
     ActivationMode activation = ActivationMode::InProcess;
     std::string nvpresent_path;
     bool enable_vulkan = true;
-    int overlay_telemetry = 1;
-    int force_triple_buffering = 0;
-    int max_frame_latency = 0;
+    int overlay_telemetry = -1;      // -1 = Auto (on), 0 = Off, 1 = On
+    int force_triple_buffering = -1; // -1 = Auto (on except Quality), 0 = Off, 1 = On
+    int max_frame_latency = -1;      // -1 = Auto (0; 3 in UltraPerformance), 0 = GameNative, 1..4 = explicit
     float flow_divisor = 0.0f;
     int attn_prune = 0;
     bool trace_cuda_submissions = false;
+
+    // [NVOF] Hardware optical-flow tuning (Auto = resolution + GPU-budget adaptive)
+    NvofFlowResolution nvof_flow_res = NvofFlowResolution::Auto;
+    NvofFlowQuality nvof_flow_quality = NvofFlowQuality::Auto;
+    int nvof_gpu_budget_percent = 25; // 0 = unlimited, 5..80 = target max % of real frame time
 
     // [D3D11Bridge]
     bool d3d11_bridge_enabled = true;
@@ -59,7 +96,7 @@ struct Config {
     // [Overlay]
     bool hud_enabled = true;
     std::uint32_t hud_toggle_vk = 0x79; // VK_F10
-    std::uint32_t mode_cycle_vk = 0;    // Disabled in v0.5.0 (Parity locked)
+    std::uint32_t mode_cycle_vk = 0;
     int hud_pos_x = 16;
     int hud_pos_y = 16;
     int hud_opacity = 215;
@@ -73,15 +110,20 @@ struct Config {
     std::vector<std::string> warnings;
 
     [[nodiscard]] bool effective_overlay_telemetry() const noexcept {
+        if (overlay_telemetry == 0) return false;
+        if (overlay_telemetry == 1) return true;
         return true;
     }
 
     [[nodiscard]] bool effective_triple_buffering() const noexcept {
-        return false;
+        if (force_triple_buffering == 0) return false;
+        if (force_triple_buffering == 1) return true;
+        return quality_mode != QualityMode::Parity;
     }
 
     [[nodiscard]] int effective_max_frame_latency() const noexcept {
-        return 0;
+        if (max_frame_latency >= 0) return max_frame_latency;
+        return (quality_mode == QualityMode::UltraPerformance) ? 3 : 0;
     }
 
     [[nodiscard]] float effective_flow_divisor(QualityMode /*active_mode*/) const noexcept {
@@ -151,6 +193,49 @@ inline bool parse_float(std::string_view v, float& out, float min_v, float max_v
     } catch (...) {
         return false;
     }
+}
+
+inline bool parse_auto_or_bool(std::string_view v, int& out) {
+    const auto low = to_lower(v);
+    if (low == "auto" || low == "-1") { out = -1; return true; }
+    bool b = false;
+    if (parse_bool(v, b)) { out = b ? 1 : 0; return true; }
+    return false;
+}
+
+inline bool parse_backend_pref(std::string_view v, BackendPreference& out) {
+    const auto low = to_lower(v);
+    if (low == "auto") { out = BackendPreference::Auto; return true; }
+    if (low == "driverai" || low == "driver" || low == "ai") { out = BackendPreference::DriverAI; return true; }
+    if (low == "nvof" || low == "opticalflow") { out = BackendPreference::NVOF; return true; }
+    return false;
+}
+
+inline bool parse_quality_mode(std::string_view v, QualityMode& out) {
+    const auto low = to_lower(v);
+    if (low == "auto") { out = QualityMode::Auto; return true; }
+    if (low == "parity" || low == "quality" || low == "high") { out = QualityMode::Parity; return true; }
+    if (low == "balanced" || low == "bal") { out = QualityMode::Balanced; return true; }
+    if (low == "performance" || low == "perf" || low == "fast") { out = QualityMode::Performance; return true; }
+    if (low == "ultraperformance" || low == "ultra" || low == "maxfps") { out = QualityMode::UltraPerformance; return true; }
+    return false;
+}
+
+inline bool parse_nvof_flow_res(std::string_view v, NvofFlowResolution& out) {
+    const auto low = to_lower(v);
+    if (low == "auto") { out = NvofFlowResolution::Auto; return true; }
+    if (low == "full") { out = NvofFlowResolution::Full; return true; }
+    if (low == "half") { out = NvofFlowResolution::Half; return true; }
+    return false;
+}
+
+inline bool parse_nvof_flow_quality(std::string_view v, NvofFlowQuality& out) {
+    const auto low = to_lower(v);
+    if (low == "auto") { out = NvofFlowQuality::Auto; return true; }
+    if (low == "slow" || low == "high" || low == "quality") { out = NvofFlowQuality::Slow; return true; }
+    if (low == "medium" || low == "med" || low == "balanced") { out = NvofFlowQuality::Medium; return true; }
+    if (low == "fast" || low == "performance" || low == "low") { out = NvofFlowQuality::Fast; return true; }
+    return false;
 }
 
 inline bool parse_vk_key(std::string_view v, std::uint32_t& out) {
@@ -224,13 +309,74 @@ inline Config parse_ini_text(std::string_view text) {
         if (section == "general") {
             if (key == "enabled") {
                 if (!detail::parse_bool(val, cfg.enabled)) invalid("0/1");
-            } else if (key == "backend" || key == "qualitymode") {
-                // Locked to Auto + 100% Parity in v0.5.0; silently accept legacy keys
+            } else if (key == "backend") {
+                if (!detail::parse_backend_pref(val, cfg.backend)) invalid("Auto|DriverAI|NVOF");
+            } else if (key == "mode" || key == "qualitymode") {
+                if (!detail::parse_quality_mode(val, cfg.quality_mode)) {
+                    invalid("Auto|Quality|Balanced|Performance|UltraPerformance");
+                }
             } else {
                 cfg.warnings.push_back("Line " + std::to_string(line_no) + ": unknown key [General] " + key);
             }
-        } else if (section == "driverai" || section == "d3d11bridge" || section == "quality" || section == "performance") {
-            // Silently ignore legacy advanced tuning sections (Parity & Flip/Bridge defaults locked)
+        } else if (section == "driverai") {
+            if (key == "mode" || key == "qualitymode") {
+                if (!detail::parse_quality_mode(val, cfg.quality_mode)) {
+                    invalid("Auto|Quality|Balanced|Performance|UltraPerformance");
+                }
+            } else if (key == "triplebuffering" || key == "forcetriplebuffering") {
+                if (!detail::parse_auto_or_bool(val, cfg.force_triple_buffering)) invalid("Auto|0|1");
+            } else if (key == "maxframelatency") {
+                if (detail::to_lower(val) == "auto") {
+                    cfg.max_frame_latency = -1;
+                } else if (!detail::parse_int(val, cfg.max_frame_latency, 0, 4)) {
+                    invalid("Auto|0..4");
+                }
+            } else if (key == "enablevulkan") {
+                if (!detail::parse_bool(val, cfg.enable_vulkan)) invalid("0/1");
+            } else if (key == "enableoverlaytelemetry") {
+                if (!detail::parse_auto_or_bool(val, cfg.overlay_telemetry)) invalid("Auto|0|1");
+            } else if (key == "allowsm86rewrite") {
+                if (!detail::parse_bool(val, cfg.allow_sm86_rewrite)) invalid("0/1");
+            } else if (key == "activation") {
+                const auto low = detail::to_lower(val);
+                if (low == "inprocess") cfg.activation = ActivationMode::InProcess;
+                else if (low == "passive") cfg.activation = ActivationMode::Passive;
+                else invalid("InProcess|Passive");
+            } else if (key == "nvpresentpath") {
+                cfg.nvpresent_path = val;
+            } else if (key == "flowdivisor" || key == "attnprune" || key == "tracecudasubmissions") {
+                // Legacy v0.4 keys silently absorbed
+            } else {
+                cfg.warnings.push_back("Line " + std::to_string(line_no) + ": unknown key [DriverAI] " + key);
+            }
+        } else if (section == "nvof") {
+            if (key == "flowresolution") {
+                if (!detail::parse_nvof_flow_res(val, cfg.nvof_flow_res)) invalid("Auto|Full|Half");
+            } else if (key == "flowquality") {
+                if (!detail::parse_nvof_flow_quality(val, cfg.nvof_flow_quality)) invalid("Auto|Slow|Medium|Fast");
+            } else if (key == "gpubudgetpercent" || key == "gpubudget") {
+                if (detail::to_lower(val) == "auto") {
+                    cfg.nvof_gpu_budget_percent = 25;
+                } else if (detail::to_lower(val) == "off" || detail::to_lower(val) == "unlimited") {
+                    cfg.nvof_gpu_budget_percent = 0;
+                } else if (!detail::parse_int(val, cfg.nvof_gpu_budget_percent, 0, 80)) {
+                    invalid("0|5..80|Auto");
+                }
+            } else {
+                cfg.warnings.push_back("Line " + std::to_string(line_no) + ": unknown key [NVOF] " + key);
+            }
+        } else if (section == "d3d11bridge") {
+            if (key == "enabled") {
+                if (!detail::parse_bool(val, cfg.d3d11_bridge_enabled)) invalid("0/1");
+            } else if (key == "usesharedfence") {
+                if (!detail::parse_bool(val, cfg.d3d11_use_shared_fence)) invalid("0/1");
+            } else if (key == "allowtearing") {
+                if (!detail::parse_bool(val, cfg.d3d11_allow_tearing)) invalid("0/1");
+            } else {
+                cfg.warnings.push_back("Line " + std::to_string(line_no) + ": unknown key [D3D11Bridge] " + key);
+            }
+        } else if (section == "quality" || section == "performance") {
+            // Silently absorb legacy advanced sections
         } else if (section == "overlay") {
             if (key == "enabled") {
                 if (!detail::parse_bool(val, cfg.hud_enabled)) invalid("0/1");

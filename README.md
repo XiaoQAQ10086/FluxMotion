@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#前置条件与运行要求)
-[![Version: v0.1.2-preview](https://img.shields.io/badge/Version-v0.1.2--preview-orange.svg)](#支持矩阵与项目状态)
+[![Version: v0.1.3-preview](https://img.shields.io/badge/Version-v0.1.3--preview-orange.svg)](#支持矩阵与项目状态)
 
 </div>
 
@@ -52,10 +52,10 @@
 - **零重启纯内存激活**：不写入或篡改全局/单游戏 NVIDIA DRS 配置，直接在进程内存内执行驱动初始化与结构适配，避免传统自重启代理引发的 Steam / Epic / 启动器进程追踪中断问题。
 - **全现代 64 位 API 接管**：
   - **DirectX 12**：原生接入 `NvPresent64` 交换链包装与 GPU 跨队列围栏同步。
-  - **DirectX 11**：Flip-Model 交换链默认保留游戏原生缓冲数与低延迟队列设置，不额外注入强制三缓冲或延迟参数；对传统 `BitBlt`（`DISCARD` / `SEQUENTIAL`）交换链通过基于 `D3D11.4 <-> D3D12` 共享围栏的 `D3D11Bridge` 零阻塞桥接。
-  - **Vulkan**：`DriverAI` 通过拦截 `nvoglv64.dll` 官方 `VK_LAYER_NV_present` 层链接入；`NVOF` 通过 `Vulkan <-> D3D11` Win32 外部共享纹理与时间线信号量（Timeline Semaphore）实现显存零拷贝互通。
-- **防漏拦截启动机制**：通过 `kernelbase.dll!LoadLibraryExW`、`D3D11CreateDevice` 及 `CreateDXGIFactory*` 捕获动态加载与延迟初始化的图形库，防止快速启动游戏漏接。
-- **RTX 20 抗鬼影管线优化（v0.1.0 预览版内置）**：在 HLSL 合成阶段引入 5 点邻域静态 HUD/文字/准星锁定、12px 多尺度重复纹理防撕裂修正、单侧遮挡边缘吸附及细物体对比度保护，并支持 OFA 硬件队列即时提交。
+  - **DirectX 11**：`Auto` 模式下对非 `WAITABLE_OBJECT` 的 Flip-Model 交换链自动安全提升三缓冲（`2 -> 3`）消峰（`Mode=Quality` 则完全保留原生双缓冲最低延迟）；对传统 `BitBlt`（`DISCARD` / `SEQUENTIAL`）交换链通过基于 `D3D11.4 <-> D3D12` 共享围栏与 3 槽位环形分配器的 `D3D11Bridge` 零阻塞桥接。
+  - **Vulkan**：`DriverAI` 通过拦截 `nvoglv64.dll` 官方 `VK_LAYER_NV_present` 层链接入；`NVOF` 通过 `Vulkan <-> D3D11` Win32 外部共享纹理（直写 `shared_out` RTV 零多余拷贝）与时间线信号量（Timeline Semaphore）实现显存零拷贝互通。
+- **防漏拦截启动机制**：通过 `kernelbase.dll!LoadLibraryExW`、`D3D11CreateDevice` 及 `CreateDXGIFactory*` 捕获动态加载与延迟初始化的图形库，并通过无锁 COM 虚表槽补丁免疫 RTSS / MSI Afterburner 等第三方覆盖层的内联 Hook 覆盖。
+- **RTX 20 / NVOF 高吞吐抗鬼影管线（v0.1.3 性能重构）**：支持自适应半分辨率硬件光流（2K/4K 仅光流降采，色彩与合成保持 100% 原生分辨率，OFA 提速 4–8×）、按误差动态剪枝的 3 档 HLSL 抗鬼影合成着色器（动态画面下稳态像素开销低至 ~0.12–0.33 ms）、无阻塞 D3D11 GPU 时间戳预算自适应，并移除了 D3D12/Vulkan 互操作中的 2 次多余全屏拷贝。
 - **零 GPU 计算开销的悬浮监测（`F10`）**：采用独立 Win32 分层窗口展示状态与帧率数据，不占用显卡计算与渲染队列；配套分步体检日志（`fluxmotion\logs\*.log`）便于精确定位兼容性问题。
 
 ---
@@ -97,12 +97,30 @@
 
 ## 配置文件说明（`fluxmotion.ini`）
 
-为避免不当改动内部调度引发伪影或异常，[config/fluxmotion.ini](config/fluxmotion.ini) 仅保留安全可控的用户选项（旧版配置中的底层调参字段会被自动安全忽略）：
+[config/fluxmotion.ini](config/fluxmotion.ini) 默认开箱即用（`Mode=Auto` 智能自适应），同时也开放了安全可控的后端与性能档位选项：
 
 ```ini
 [General]
 ; 1 = 开启补帧，0 = 关闭补帧
 Enabled=1
+; 后端选择：Auto（推荐）| DriverAI | NVOF
+Backend=Auto
+; 性能与画质档位：Auto（智能自适应，推荐）| Quality | Balanced | Performance
+Mode=Auto
+
+[DriverAI]
+; D3D11 非 waitable 交换链三缓冲消峰：Auto | 0 | 1
+TripleBuffering=Auto
+; D3D11 最大帧延迟队列：Auto（0=游戏原生）| 0..4
+MaxFrameLatency=Auto
+
+[NVOF]
+; 硬件光流分辨率：Auto（<=1080p 全分辨率，>1080p 半分辨率，画面本体始终 100% 原生）| Full | Half
+FlowResolution=Auto
+; 硬件光流预设：Auto | Slow | Medium | Fast
+FlowQuality=Auto
+; Auto 模式 GPU 耗时预算上限（占单帧时间百分比，0 = 不限制，默认 25）
+GpuBudgetPercent=25
 
 [Overlay]
 ; 游戏左上角状态面板：1 = 显示，0 = 隐藏

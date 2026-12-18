@@ -23,7 +23,7 @@ public:
 
     static bool runtime_available() noexcept;
 
-    // perf_tier: 0 = NV_OF_PERF_LEVEL_SLOW (Parity), 1 = MEDIUM (Balanced/Perf), 2 = FAST (UltraPerformance)
+    // perf_tier: 0 = NV_OF_PERF_LEVEL_SLOW, 1 = MEDIUM, 2 = FAST
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context,
                     UINT width, UINT height,
                     ID3D11Texture2D* const input_frames[2],
@@ -36,6 +36,7 @@ public:
     HRESULT execute(ID3D11Texture2D* prev_frame, ID3D11Texture2D* curr_frame,
                     ID3D11Texture2D* const flow_outputs[2]) noexcept;
 
+    int actual_perf_tier() const noexcept;
     bool ready() const noexcept;
     void reset() noexcept;
 

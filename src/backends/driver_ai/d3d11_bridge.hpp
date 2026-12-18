@@ -57,9 +57,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Fence> shared_fence11_;
     Microsoft::WRL::ComPtr<ID3D11Query> copy_query11_;
 
+    static constexpr UINT kAllocSlots = 3;
+
     Microsoft::WRL::ComPtr<ID3D12Device> device12_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue12_;
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc12_[2];
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc12_[kAllocSlots];
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list12_;
     Microsoft::WRL::ComPtr<ID3D12Resource> shared12_;
     Microsoft::WRL::ComPtr<ID3D12Fence> shared_fence12_;
@@ -69,7 +71,7 @@ private:
     HANDLE frame_event_ = nullptr;
     std::uint64_t shared_fence_val_ = 0;
     std::uint64_t frame_fence_val_ = 0;
-    std::uint64_t slot_fence_val_[2] = {0, 0};
+    std::uint64_t slot_fence_val_[kAllocSlots] = {0, 0, 0};
     UINT slot_idx_ = 0;
 };
 

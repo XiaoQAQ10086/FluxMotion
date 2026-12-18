@@ -131,18 +131,25 @@ __declspec(dllexport) std::int32_t FM_CALL FluxMotion_Bootstrap(const fm::abi::B
     FM_LOG_INF("FluxMotion v%s (Built %s %s) | PID=%lu", FLUXMOTION_VERSION, __DATE__, __TIME__, GetCurrentProcessId());
     FM_LOG_INF("[Checklist 1/6] Proxy='%ls' (dir=%ls)", proxy_name.c_str(), proxy_dir.c_str());
     FM_LOG_INF("                EXE=%ls", exe_path.c_str());
-    // Optional developer/test-only backend override via environment variable (not exposed in user INI)
-    char env_backend[32]{};
-    if (GetEnvironmentVariableA("FLUXMOTION_BACKEND", env_backend, sizeof(env_backend)) > 0) {
-        if (_stricmp(env_backend, "DriverAI") == 0) g_cfg.backend = fm::config::BackendPreference::DriverAI;
-        else if (_stricmp(env_backend, "NVOF") == 0) g_cfg.backend = fm::config::BackendPreference::NVOF;
+    // Optional developer/test overrides via environment variables
+    char env_buf[64]{};
+    if (GetEnvironmentVariableA("FLUXMOTION_BACKEND", env_buf, sizeof(env_buf)) > 0) {
+        fm::config::detail::parse_backend_pref(env_buf, g_cfg.backend);
+    }
+    if (GetEnvironmentVariableA("FLUXMOTION_MODE", env_buf, sizeof(env_buf)) > 0) {
+        fm::config::detail::parse_quality_mode(env_buf, g_cfg.quality_mode);
     }
 
     FM_LOG_INF("                Config=%ls", ini_path.empty() ? L"<defaults (fluxmotion.ini not found)>" : ini_path.c_str());
-    FM_LOG_INF("                Settings: Enabled=%d Backend=%d Quality=100%%-Parity TripleBuf=%d MaxLat=%d D3D11Bridge=%d Vulkan=%d HUD=%d(VK=0x%X) StatsSec=%d LogLevel=%d",
-               g_cfg.enabled ? 1 : 0, int(g_cfg.backend),
+    FM_LOG_INF("                Settings: Enabled=%d Backend=%s Mode=%s TripleBuf=%d MaxLat=%d NVOF(%s/%s/%d%%) D3D11Bridge=%d Vulkan=%d HUD=%d(VK=0x%X) StatsSec=%d LogLevel=%d",
+               g_cfg.enabled ? 1 : 0,
+               fm::config::backend_pref_name(g_cfg.backend),
+               fm::config::quality_mode_name(g_cfg.quality_mode),
                g_cfg.effective_triple_buffering() ? 1 : 0,
                g_cfg.effective_max_frame_latency(),
+               fm::config::nvof_flow_res_name(g_cfg.nvof_flow_res),
+               fm::config::nvof_flow_quality_name(g_cfg.nvof_flow_quality),
+               g_cfg.nvof_gpu_budget_percent,
                g_cfg.d3d11_bridge_enabled ? 1 : 0,
                g_cfg.enable_vulkan ? 1 : 0,
                g_cfg.hud_enabled ? 1 : 0, g_cfg.hud_toggle_vk,

@@ -86,6 +86,7 @@ struct NvofSession::Impl {
     bool submitted = false;
     bool faulted = false;
     bool temporal_hints = true;
+    int active_perf_tier = 1;
     ID3D11Texture2D* last_curr = nullptr;
     ULONGLONG last_exec_ms = 0;
 
@@ -167,9 +168,11 @@ struct NvofSession::Impl {
         if (FAILED(dev->CreateQuery(&qd, &done_query))) return false;
 
         initialized = true;
-        const char* preset_str = (p.perfLevel == NV_OF_PERF_LEVEL_SLOW) ? "SLOW(Parity)"
-                               : (p.perfLevel == NV_OF_PERF_LEVEL_FAST) ? "FAST(UltraPerformance)"
-                                                                        : "MEDIUM(Balanced/Perf)";
+        active_perf_tier = (p.perfLevel == NV_OF_PERF_LEVEL_SLOW) ? 0
+                         : (p.perfLevel == NV_OF_PERF_LEVEL_FAST) ? 2 : 1;
+        const char* preset_str = (p.perfLevel == NV_OF_PERF_LEVEL_SLOW) ? "SLOW"
+                               : (p.perfLevel == NV_OF_PERF_LEVEL_FAST) ? "FAST"
+                                                                        : "MEDIUM";
         FM_LOG_INF("[Checklist 4/6] NVOF D3D11 API5 session ACTIVE: %ux%u grid=%u preset=%s pred=BOTH",
                    width, height, kGridSize, preset_str);
         return true;
@@ -279,6 +282,10 @@ HRESULT NvofSession::execute(ID3D11Texture2D* prev_frame, ID3D11Texture2D* curr_
                              ID3D11Texture2D* const flow_outputs[2]) noexcept {
     if (!impl_) return E_UNEXPECTED;
     return impl_->execute(prev_frame, curr_frame, flow_outputs);
+}
+
+int NvofSession::actual_perf_tier() const noexcept {
+    return impl_ ? impl_->active_perf_tier : 1;
 }
 
 bool NvofSession::ready() const noexcept {

@@ -70,7 +70,8 @@ void D3D11Bridge::reset() {
         // GPU did not drain safely; detach so we never destroy in-flight GPU objects
         device11_.Detach(); ctx11_.Detach(); ctx11_4_.Detach();
         shared11_.Detach(); resolve11_.Detach(); shared_fence11_.Detach(); copy_query11_.Detach();
-        device12_.Detach(); queue12_.Detach(); alloc12_[0].Detach(); alloc12_[1].Detach();
+        device12_.Detach(); queue12_.Detach();
+        for (UINT i = 0; i < kAllocSlots; ++i) alloc12_[i].Detach();
         list12_.Detach(); shared12_.Detach(); shared_fence12_.Detach(); frame_fence12_.Detach();
         shadow_.Detach();
         frame_event_ = nullptr;
@@ -87,8 +88,10 @@ void D3D11Bridge::reset() {
     shared_fence12_.Reset();
     shared12_.Reset();
     list12_.Reset();
-    alloc12_[0].Reset();
-    alloc12_[1].Reset();
+    for (UINT i = 0; i < kAllocSlots; ++i) {
+        alloc12_[i].Reset();
+        slot_fence_val_[i] = 0;
+    }
     queue12_.Reset();
     device12_.Reset();
     copy_query11_.Reset();
@@ -107,7 +110,6 @@ void D3D11Bridge::reset() {
     source_format_ = DXGI_FORMAT_UNKNOWN;
     shared_fence_val_ = 0;
     frame_fence_val_ = 0;
-    slot_fence_val_[0] = slot_fence_val_[1] = 0;
     slot_idx_ = 0;
 }
 
@@ -199,7 +201,7 @@ bool D3D11Bridge::create_shared_resources(IDXGISwapChain* source, DXGI_FORMAT li
         if (FAILED(device11_->CreateQuery(&qd, &copy_query11_))) return false;
     }
 
-    for (int i = 0; i < 2; ++i) {
+    for (UINT i = 0; i < kAllocSlots; ++i) {
         if (FAILED(device12_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc12_[i])))) {
             return false;
         }
@@ -330,8 +332,8 @@ HRESULT D3D11Bridge::prepare_and_present(IDXGISwapChain* source, UINT sync_inter
         }
     }
 
-    // Only wait for the command allocator slot we are about to reuse (double-buffered -> near-zero stall)
-    const UINT cur_slot = slot_idx_ & 1u;
+    // Triple-buffered command allocator ring matching shadow_->BufferCount = 3 -> zero CPU stall
+    const UINT cur_slot = slot_idx_ % kAllocSlots;
     if (FAILED(wait_d3d12_inflight(slot_fence_val_[cur_slot]))) {
         reset();
         permanently_failed_ = true;
@@ -413,7 +415,7 @@ HRESULT D3D11Bridge::prepare_and_present(IDXGISwapChain* source, UINT sync_inter
     ++frame_fence_val_;
     queue12_->Signal(frame_fence12_.Get(), frame_fence_val_);
     slot_fence_val_[cur_slot] = frame_fence_val_;
-    slot_idx_ = cur_slot ^ 1u;
+    slot_idx_ = (cur_slot + 1u) % kAllocSlots;
     return phr;
 }
 

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "backends/nvof/nvof_policy.hpp"
 #include "common/abi.hpp"
 #include "common/config.hpp"
 #include "common/fatbin_rewriter.hpp"
@@ -155,14 +156,21 @@ void test_config_parser() {
 [General]
 Enabled=1
 Backend=DriverAI
+Mode=Performance
 
 [DriverAI]
-QualityMode=Performance
+TripleBuffering=1
+MaxFrameLatency=2
 AllowSM86Rewrite=1
 Activation=InProcess
 EnableVulkan=1
 EnableOverlayTelemetry=Auto
 TraceCudaSubmissions=0
+
+[NVOF]
+FlowResolution=Half
+FlowQuality=Fast
+GpuBudgetPercent=30
 
 [D3D11Bridge]
 Enabled=1
@@ -184,17 +192,20 @@ PeriodicStatsSeconds=15
     const auto cfg = fm::config::parse_ini_text(sample);
     EXPECT_TRUE(cfg.warnings.empty());
     EXPECT_TRUE(cfg.enabled);
-    EXPECT_TRUE(cfg.backend == fm::config::BackendPreference::Auto);
-    EXPECT_TRUE(cfg.quality_mode == fm::config::QualityMode::Parity);
+    EXPECT_TRUE(cfg.backend == fm::config::BackendPreference::DriverAI);
+    EXPECT_TRUE(cfg.quality_mode == fm::config::QualityMode::Performance);
     EXPECT_TRUE(cfg.effective_overlay_telemetry());
-    EXPECT_TRUE(!cfg.effective_triple_buffering());
-    EXPECT_EQ(cfg.effective_max_frame_latency(), 0);
+    EXPECT_TRUE(cfg.effective_triple_buffering());
+    EXPECT_EQ(cfg.effective_max_frame_latency(), 2);
+    EXPECT_TRUE(cfg.nvof_flow_res == fm::config::NvofFlowResolution::Half);
+    EXPECT_TRUE(cfg.nvof_flow_quality == fm::config::NvofFlowQuality::Fast);
+    EXPECT_EQ(cfg.nvof_gpu_budget_percent, 30);
     EXPECT_TRUE(cfg.enable_vulkan);
     EXPECT_TRUE(cfg.allow_sm86_rewrite);
     EXPECT_TRUE(cfg.activation == fm::config::ActivationMode::InProcess);
     EXPECT_TRUE(cfg.d3d11_bridge_enabled);
     EXPECT_TRUE(cfg.d3d11_use_shared_fence);
-    EXPECT_TRUE(cfg.d3d11_allow_tearing);
+    EXPECT_TRUE(!cfg.d3d11_allow_tearing);
     EXPECT_TRUE(cfg.hud_enabled);
     EXPECT_EQ(cfg.hud_toggle_vk, 0x78u); // VK_F9
     EXPECT_EQ(cfg.hud_pos_x, 24);
@@ -203,26 +214,106 @@ PeriodicStatsSeconds=15
     EXPECT_EQ(cfg.log_level, 3);
     EXPECT_EQ(cfg.periodic_stats_seconds, 15);
 
-    const auto parity_cfg = fm::config::parse_ini_text("[General]\nEnabled=0\n");
-    EXPECT_TRUE(parity_cfg.warnings.empty());
-    EXPECT_TRUE(!parity_cfg.enabled);
-    EXPECT_TRUE(parity_cfg.quality_mode == fm::config::QualityMode::Parity);
-    EXPECT_TRUE(parity_cfg.effective_overlay_telemetry());
+    // Default Auto mode enables safe triple-buffering while preserving native frame latency
+    const auto default_cfg = fm::config::parse_ini_text("[General]\nEnabled=1\n");
+    EXPECT_TRUE(default_cfg.warnings.empty());
+    EXPECT_TRUE(default_cfg.backend == fm::config::BackendPreference::Auto);
+    EXPECT_TRUE(default_cfg.quality_mode == fm::config::QualityMode::Auto);
+    EXPECT_TRUE(default_cfg.effective_triple_buffering());
+    EXPECT_EQ(default_cfg.effective_max_frame_latency(), 0);
+    EXPECT_TRUE(default_cfg.effective_overlay_telemetry());
+
+    // Quality (Parity) mode keeps swapchain buffer count untouched for minimum latency
+    const auto qual_cfg = fm::config::parse_ini_text("[General]\nMode=Quality\n");
+    EXPECT_TRUE(qual_cfg.warnings.empty());
+    EXPECT_TRUE(qual_cfg.quality_mode == fm::config::QualityMode::Parity);
+    EXPECT_TRUE(!qual_cfg.effective_triple_buffering());
+    EXPECT_EQ(qual_cfg.effective_max_frame_latency(), 0);
 
     const auto bad = fm::config::parse_ini_text(
         "[General]\nEnabled=maybe\nUnknownKey=1\n[Overlay]\nOpacity=999\n");
     EXPECT_EQ(bad.warnings.size(), std::size_t{3});
 
-    // Legacy v0.4 INI keys are silently absorbed without warnings while preserving locked Parity + zero-loss defaults
+    // Legacy v0.4 INI keys are accepted without warnings
     const auto legacy_cfg = fm::config::parse_ini_text(
         "[General]\nBackend=NVOF\n[DriverAI]\nQualityMode=UltraPerformance\nFlowDivisor=5.0\nAttnPrune=2\n[D3D11Bridge]\nAllowTearing=0\n[Overlay]\nCycleModeKey=F11\n");
     EXPECT_TRUE(legacy_cfg.warnings.empty());
-    EXPECT_TRUE(legacy_cfg.backend == fm::config::BackendPreference::Auto);
-    EXPECT_TRUE(legacy_cfg.quality_mode == fm::config::QualityMode::Parity);
-    EXPECT_EQ(legacy_cfg.effective_flow_divisor(legacy_cfg.quality_mode), 2.50f);
-    EXPECT_EQ(legacy_cfg.effective_attn_prune(legacy_cfg.quality_mode), 0);
+    EXPECT_TRUE(legacy_cfg.backend == fm::config::BackendPreference::NVOF);
+    EXPECT_TRUE(legacy_cfg.quality_mode == fm::config::QualityMode::UltraPerformance);
+    EXPECT_EQ(legacy_cfg.effective_max_frame_latency(), 3);
     EXPECT_EQ(legacy_cfg.mode_cycle_vk, 0u);
     std::cout << "[PASS] test_config_parser\n";
+}
+
+void test_nvof_adaptive_policy() {
+    using namespace fm::nvof;
+
+    // 1. Half-resolution flow geometry & exact pixel mapping
+    const auto d2k = compute_flow_dims(2560, 1440, true, 4);
+    EXPECT_TRUE(d2k.half_res);
+    EXPECT_EQ(d2k.of_width, 1280u);
+    EXPECT_EQ(d2k.of_height, 720u);
+    EXPECT_EQ(d2k.grid_width, 320u);
+    EXPECT_EQ(d2k.grid_height, 180u);
+    EXPECT_TRUE(d2k.flow_block_x > 7.99f && d2k.flow_block_x < 8.01f);
+    EXPECT_TRUE(d2k.flow_scale_x > 0.0624f && d2k.flow_scale_x < 0.0626f);
+
+    // Odd resolution 1366x768 rounds up to even OFA input 684x384 with exact aspect-preserving scale
+    const auto dodd = compute_flow_dims(1366, 768, true, 4);
+    EXPECT_TRUE(dodd.half_res);
+    EXPECT_EQ(dodd.of_width, 684u);
+    EXPECT_EQ(dodd.of_height, 384u);
+    EXPECT_TRUE(dodd.flow_block_x > 7.98f && dodd.flow_block_x < 8.00f);
+
+    // Tiny windows stay full-res
+    const auto dtiny = compute_flow_dims(480, 360, true, 4);
+    EXPECT_TRUE(!dtiny.half_res);
+    EXPECT_EQ(dtiny.of_width, 480u);
+
+    // 2. Resolution-aware initial profile selection
+    fm::config::Config auto_cfg;
+    EXPECT_TRUE(choose_initial_profile(auto_cfg, 1920, 1080) == NvofProfile::FullFast);
+    EXPECT_TRUE(choose_initial_profile(auto_cfg, 2560, 1440) == NvofProfile::HalfMed);
+    EXPECT_TRUE(choose_initial_profile(auto_cfg, 3840, 2160) == NvofProfile::HalfMed);
+
+    fm::config::Config perf_cfg;
+    perf_cfg.quality_mode = fm::config::QualityMode::Performance;
+    EXPECT_TRUE(choose_initial_profile(perf_cfg, 1920, 1080) == NvofProfile::HalfFast);
+    EXPECT_TRUE(!is_adaptive_enabled(perf_cfg));
+
+    // 3. Budget controller steps down when GPU cost exceeds budget (after warmup + min samples + cooldown)
+    NvofBudgetController ctrl;
+    ctrl.configure(auto_cfg, 2560, 1440, 0.0);
+    EXPECT_TRUE(ctrl.current() == NvofProfile::HalfMed);
+    EXPECT_TRUE(ctrl.adaptive());
+
+    bool switched = false;
+    for (int i = 0; i < 30; ++i) {
+        // 5.5ms GPU cost on 12ms frame (budget = 25% of 12ms = 3.0ms -> clearly over budget)
+        if (ctrl.observe(5.5, 12.0, 1.0 + i * 0.5)) {
+            switched = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(switched);
+    EXPECT_TRUE(ctrl.current() == NvofProfile::HalfFast);
+
+    // 4. Budget controller at 1080p low-FPS with plentiful headroom upgrades FullFast -> FullMed
+    NvofBudgetController ctrl1080;
+    ctrl1080.configure(auto_cfg, 1920, 1080, 0.0);
+    EXPECT_TRUE(ctrl1080.current() == NvofProfile::FullFast);
+    bool upgraded = false;
+    for (int i = 0; i < 30; ++i) {
+        // 1.5ms GPU cost on 25ms (40 FPS) frame (budget = 5.5ms cap -> 1.5ms < 50% -> upgrade to FullMed)
+        if (ctrl1080.observe(1.5, 25.0, 1.0 + i * 0.5)) {
+            upgraded = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(upgraded);
+    EXPECT_TRUE(ctrl1080.current() == NvofProfile::FullMed);
+
+    std::cout << "[PASS] test_nvof_adaptive_policy\n";
 }
 
 void test_fatbin_abi_v7_and_v8() {
@@ -481,6 +572,7 @@ void test_vtable_slot_hook() {
 
 int main() {
     test_config_parser();
+    test_nvof_adaptive_policy();
     test_fatbin_abi_v7_and_v8();
     test_live_driver_62147_readonly();
     test_nvp_cfg_decoder_variants();

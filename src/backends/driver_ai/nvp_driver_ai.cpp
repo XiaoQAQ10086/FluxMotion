@@ -696,7 +696,10 @@ bool prepare_loaded_nvpresent(HMODULE mod, bool call_init_d3d) {
     if (cfg_ptr[cl.etw_off] != etw_val && c4.apply(cfg_ptr + cl.etw_off, &etw_val, 1)) {
         g_state.patches.push_back(std::move(c4));
     }
-    FM_LOG_INF("[DriverAI] Locked 100%% Parity AI quality -> cfg[+0x%X] ETW/Telemetry=%u (0ms AI hook overhead).",
+    FM_LOG_INF("[DriverAI] Mode=%s TripleBuf=%d MaxLat=%d -> cfg[+0x%X] ETW/Telemetry=%u (100%% native AI fidelity).",
+               fm::config::quality_mode_name(g_state.cfg.quality_mode),
+               g_state.cfg.effective_triple_buffering() ? 1 : 0,
+               g_state.cfg.effective_max_frame_latency(),
                cl.etw_off,
                want_etw ? 1u : 0u);
 
@@ -874,7 +877,8 @@ HRESULT WINAPI hooked_factory_create_sc(IDXGIFactory* self, IUnknown* dev,
     const bool d11 = !t_in_bridge_create && is_d3d11_device(dev);
     if (d11 && desc && g_state.cfg.effective_triple_buffering() &&
         desc->BufferDesc.Width >= 320 && desc->BufferDesc.Height >= 240 &&
-        is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2) {
+        is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
+        (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
         mod = *desc;
         mod.BufferCount = 3;
         promoted = true;
@@ -906,7 +910,8 @@ HRESULT WINAPI hooked_factory_create_sc_hwnd(IDXGIFactory2* self, IUnknown* dev,
     const bool d11 = !t_in_bridge_create && is_d3d11_device(dev);
     if (d11 && desc && g_state.cfg.effective_triple_buffering() &&
         desc->Width >= 320 && desc->Height >= 240 &&
-        is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2) {
+        is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
+        (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
         mod = *desc;
         mod.BufferCount = 3;
         promoted = true;
@@ -1239,7 +1244,8 @@ HRESULT WINAPI hooked_d3d11_create_device_and_sc(
     bool promoted = false;
     if (sc_desc && g_state.cfg.effective_triple_buffering() &&
         sc_desc->BufferDesc.Width >= 320 && sc_desc->BufferDesc.Height >= 240 &&
-        is_flip_effect(sc_desc->SwapEffect) && sc_desc->BufferCount == 2) {
+        is_flip_effect(sc_desc->SwapEffect) && sc_desc->BufferCount == 2 &&
+        (sc_desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
         mod = *sc_desc;
         mod.BufferCount = 3;
         promoted = true;

@@ -67,7 +67,6 @@ struct D3D12Interop {
 
     ComPtr<ID3D12Resource> shared_in12;
     ComPtr<ID3D12Resource> shared_out12;
-    ComPtr<ID3D12Resource> backup12;
 
     ComPtr<ID3D11Device> dev11;
     ComPtr<ID3D11DeviceContext> ctx11;
@@ -75,6 +74,7 @@ struct D3D12Interop {
     ComPtr<ID3D11Fence> fence11;
     ComPtr<ID3D11Texture2D> shared_in11;
     ComPtr<ID3D11Texture2D> shared_out11;
+    ComPtr<ID3D11RenderTargetView> shared_out11_rtv;
 
     UINT width = 0;
     UINT height = 0;
@@ -112,13 +112,13 @@ struct D3D12Interop {
 
     void reset() noexcept {
         wait_idle();
+        shared_out11_rtv.Reset();
         shared_out11.Reset();
         shared_in11.Reset();
         fence11.Reset();
         ctx11_4.Reset();
         ctx11.Reset();
         dev11.Reset();
-        backup12.Reset();
         shared_out12.Reset();
         shared_in12.Reset();
         fence12.Reset();
@@ -201,6 +201,7 @@ struct D3D12Interop {
             rd.MipLevels = 1;
             rd.Format = eff_fmt;
             rd.SampleDesc.Count = 1;
+            // D3D12 -> D3D11 OpenSharedResource1 requires both ALLOW_RENDER_TARGET and ALLOW_SIMULTANEOUS_ACCESS
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
             if (FAILED(dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd,
                                                       D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r12)))) {
@@ -213,23 +214,15 @@ struct D3D12Interop {
             return SUCCEEDED(hr);
         };
 
-        if (!make_shared_pair(shared_in12, shared_in11) || !make_shared_pair(shared_out12, shared_out11)) {
+        if (!make_shared_pair(shared_in12, shared_in11) ||
+            !make_shared_pair(shared_out12, shared_out11)) {
             return false;
         }
-
-        // Pure D3D12 backup texture for ultra-fast original frame restoration
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = w;
-        rd.Height = h;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.Format = eff_fmt;
-        rd.SampleDesc.Count = 1;
-        if (FAILED(dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&backup12)))) {
+        // Create direct RTV on shared_out11 so SynthesizePS writes straight into D3D12's shared output (0 extra copy!)
+        D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+        rtvd.Format = eff_fmt;
+        rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (FAILED(dev11->CreateRenderTargetView(shared_out11.Get(), &rtvd, &shared_out11_rtv))) {
             return false;
         }
 
@@ -248,7 +241,7 @@ struct D3D12Interop {
         return SUCCEEDED(queue12->Wait(fence12.Get(), sig));
     }
 
-    bool copy_backbuf_to_in_and_backup(ID3D12Resource* backbuf) noexcept {
+    bool copy_backbuf_to_in(ID3D12Resource* backbuf) noexcept {
         if (!ready || !backbuf) return false;
         UINT s = 0;
         if (!acquire_cmd_slot(s)) return false;
@@ -263,8 +256,8 @@ struct D3D12Interop {
                                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
         cl->ResourceBarrier(2, b_pre);
 
+        // Single copy: D3D11 only reads shared_in11, so shared_in12 stays intact for real-frame restore!
         cl->CopyResource(shared_in12.Get(), backbuf);
-        cl->CopyResource(backup12.Get(), backbuf);
 
         D3D12_RESOURCE_BARRIER b_post[2]{};
         b_post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -331,6 +324,12 @@ struct SwapChainSession {
     bool is_d3d12 = false;
     bool failed = false;
     bool announced = false;
+    bool budget_ready = false;
+    bool logged_gpu_timing = false;
+    UINT last_w = 0;
+    UINT last_h = 0;
+    double last_present_sec = 0.0;
+    NvofBudgetController budget;
     ComPtr<ID3D12CommandQueue> d3d12_queue;
     D3D12Interop d12;
     NvofSynthesizer synth;
@@ -339,6 +338,9 @@ struct SwapChainSession {
     void reset_resources() noexcept {
         synth.reset();
         d12.reset();
+        budget_ready = false;
+        logged_gpu_timing = false;
+        last_w = last_h = 0;
     }
 };
 
@@ -387,16 +389,35 @@ void set_summary(const char* s) {
     strncpy_s(g_nv.summary, sizeof(g_nv.summary), s, _TRUNCATE);
 }
 
-int nvof_perf_tier() noexcept {
-    return 0; // Locked 1:1 Parity (SLOW + Bicubic)
+double now_seconds() noexcept {
+    if (g_nv.qpc_freq.QuadPart <= 0) return 0.0;
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return static_cast<double>(t.QuadPart) / static_cast<double>(g_nv.qpc_freq.QuadPart);
 }
 
-const char* nvof_tier_desc() noexcept {
-    return "Parity(SLOW+Bicubic)";
+void observe_gpu_budget(SwapChainSession* sess, double now_sec, double real_frame_ms) noexcept {
+    GpuTimingSample sample{};
+    if (!sess->synth.consume_gpu_timing(sample)) return;
+
+    const NvofProfile before = sess->budget.current();
+    const bool switched = sess->budget.observe(sample.total_ms, real_frame_ms, now_sec);
+    if (!sess->logged_gpu_timing && sess->budget.current_ema_gpu_ms() > 0.0) {
+        sess->logged_gpu_timing = true;
+        FM_LOG_INF("[NVOF] Measured steady GPU cost (%s): Cap=%.2fms OF+Synth=%.2fms Total=%.2fms (EMA=%.2fms, frame=%.2fms)",
+                   nvof_profile_name(before), sample.of_ms, sample.synth_ms, sample.total_ms,
+                   sess->budget.current_ema_gpu_ms(), real_frame_ms);
+    }
+    if (switched) {
+        const NvofProfile after = sess->budget.current();
+        sess->logged_gpu_timing = false;
+        FM_LOG_INF("[NVOF] Auto-adapted profile %s -> %s (GPU=%.2fms, frame=%.2fms, budget=%d%%)",
+                   nvof_profile_name(before), nvof_profile_name(after),
+                   sample.total_ms, real_frame_ms, g_nv.cfg.nvof_gpu_budget_percent);
+    }
 }
 
 void maybe_boost_render_thread() noexcept {
-    // Locked Parity mode keeps game thread scheduling untouched
 }
 
 SwapChainSession* get_or_create_session(IDXGISwapChain* sc, IUnknown* dev_or_queue) {
@@ -430,7 +451,21 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
     if (sess->failed) return false;
 
     sess->hwnd = desc.OutputWindow;
-    const int perf_tier = nvof_perf_tier();
+    const double now_sec = now_seconds();
+    const double real_frame_ms = (sess->last_present_sec > 0.0 && now_sec > sess->last_present_sec)
+                                     ? ((now_sec - sess->last_present_sec) * 1000.0)
+                                     : 0.0;
+    sess->last_present_sec = now_sec;
+
+    if (!sess->budget_ready || sess->last_w != desc.BufferDesc.Width || sess->last_h != desc.BufferDesc.Height) {
+        sess->budget.configure(g_nv.cfg, desc.BufferDesc.Width, desc.BufferDesc.Height, now_sec);
+        sess->last_w = desc.BufferDesc.Width;
+        sess->last_h = desc.BufferDesc.Height;
+        sess->budget_ready = true;
+        sess->logged_gpu_timing = false;
+    }
+    const NvofProfile desired_profile = sess->budget.current();
+
     const bool flip_model = (desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ||
                              desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
     const bool allow_tearing = (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
@@ -467,10 +502,10 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
 
         if (!sess->synth.ready() || sess->synth.width() != desc.BufferDesc.Width ||
             sess->synth.height() != desc.BufferDesc.Height ||
-            sess->synth.perf_tier() != perf_tier) {
+            sess->synth.profile() != desired_profile) {
             if (!sess->synth.initialize(dev11.Get(), ctx11.Get(),
                                         desc.BufferDesc.Width, desc.BufferDesc.Height,
-                                        desc.BufferDesc.Format, perf_tier)) {
+                                        desc.BufferDesc.Format, desired_profile)) {
                 sess->failed = true;
                 FM_LOG_ERR("[NVOF] D3D11 synthesizer init failed for %ux%u.",
                            desc.BufferDesc.Width, desc.BufferDesc.Height);
@@ -481,9 +516,10 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
                 g_nv.active_confirmed = true;
                 set_summary("nvof_d3d11_active");
                 fm::telemetry::notify_api_activity("D3D11", desc.OutputWindow, true);
-                FM_LOG_INF("[Checklist 5/6] NVOF D3D11 2x frame generation ACTIVE (%ux%u, mode=%s)!",
+                FM_LOG_INF("[Checklist 5/6] NVOF D3D11 2x frame generation ACTIVE (%ux%u, profile=%s, adaptive=%d)!",
                            desc.BufferDesc.Width, desc.BufferDesc.Height,
-                           nvof_tier_desc());
+                           nvof_profile_name(desired_profile),
+                           sess->budget.adaptive() ? 1 : 0);
             }
         }
 
@@ -491,6 +527,7 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
         if (FAILED(sc->GetBuffer(0, IID_PPV_ARGS(&backbuf))) || !backbuf) return false;
 
         const bool generated = sess->synth.process_frame(backbuf.Get());
+        observe_gpu_budget(sess, now_sec, real_frame_ms);
         if (!generated) {
             return false; // Frame #1 seeded history; let caller do normal single Present
         }
@@ -521,20 +558,36 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
         return true;
     }
 
-    // D3D12 Path: Zero-CPU-stall SharedFence interop
+    // D3D12 Path: Zero-CPU-stall SharedFence interop (zero backup12 + direct shared_out11 RTV synthesis!)
     if (!sess->d3d12_queue) return false;
 
-    if (!sess->d12.ready || sess->d12.width != desc.BufferDesc.Width ||
-        sess->d12.height != desc.BufferDesc.Height ||
-        sess->synth.perf_tier() != perf_tier) {
-        sess->reset_resources();
+    const bool need_d12_init = !sess->d12.ready ||
+                               sess->d12.width != desc.BufferDesc.Width ||
+                               sess->d12.height != desc.BufferDesc.Height;
+    if (need_d12_init) {
+        sess->synth.reset();
+        sess->d12.reset();
         if (!sess->d12.init(sess->d3d12_queue.Get(), desc.BufferDesc.Width, desc.BufferDesc.Height,
-                            desc.BufferDesc.Format) ||
-            !sess->synth.initialize(sess->d12.dev11.Get(), sess->d12.ctx11.Get(),
-                                    desc.BufferDesc.Width, desc.BufferDesc.Height,
-                                    desc.BufferDesc.Format, perf_tier)) {
+                            desc.BufferDesc.Format)) {
             sess->failed = true;
-            FM_LOG_ERR("[NVOF] D3D12 cross-API NVOF init failed for %ux%u.",
+            FM_LOG_ERR("[NVOF] D3D12 cross-API interop init failed for %ux%u.",
+                       desc.BufferDesc.Width, desc.BufferDesc.Height);
+            return false;
+        }
+    }
+
+    if (!sess->synth.ready() || sess->synth.width() != desc.BufferDesc.Width ||
+        sess->synth.height() != desc.BufferDesc.Height ||
+        sess->synth.profile() != desired_profile) {
+        if (!need_d12_init) {
+            // Drain GPU before swapping NVOF profile on existing D3D12 interop device
+            sess->d12.wait_idle();
+        }
+        if (!sess->synth.initialize(sess->d12.dev11.Get(), sess->d12.ctx11.Get(),
+                                    desc.BufferDesc.Width, desc.BufferDesc.Height,
+                                    desc.BufferDesc.Format, desired_profile)) {
+            sess->failed = true;
+            FM_LOG_ERR("[NVOF] D3D12 synthesizer init failed for %ux%u.",
                        desc.BufferDesc.Width, desc.BufferDesc.Height);
             return false;
         }
@@ -543,9 +596,10 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
             g_nv.active_confirmed = true;
             set_summary("nvof_d3d12_active");
             fm::telemetry::notify_api_activity("D3D12", desc.OutputWindow, true);
-            FM_LOG_INF("[Checklist 5/6] NVOF D3D12 2x frame generation ACTIVE (%ux%u, SharedFence, mode=%s)!",
+            FM_LOG_INF("[Checklist 5/6] NVOF D3D12 2x frame generation ACTIVE (%ux%u, SharedFence, profile=%s, adaptive=%d)!",
                        desc.BufferDesc.Width, desc.BufferDesc.Height,
-                       nvof_tier_desc());
+                       nvof_profile_name(desired_profile),
+                       sess->budget.adaptive() ? 1 : 0);
         }
     }
 
@@ -556,26 +610,27 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
     ComPtr<ID3D12Resource> bb0;
     if (FAILED(sc->GetBuffer(idx0, IID_PPV_ARGS(&bb0))) || !bb0) return false;
 
-    // 1. D3D12 copies backbuffer -> shared_in12 & backup12, signals fence to D3D11
-    if (!sess->d12.copy_backbuf_to_in_and_backup(bb0.Get())) return false;
+    // 1. D3D12 copies backbuffer -> shared_in12 (single copy; also serves as original-frame backup)
+    if (!sess->d12.copy_backbuf_to_in(bb0.Get())) return false;
 
-    // 2. Private D3D11 + NVOF synthesizes t=0.5 frame
-    const bool generated = sess->synth.process_frame(sess->d12.shared_in11.Get());
+    // 2. Private D3D11 + NVOF synthesizes t=0.5 directly into shared_out11_rtv (0 extra copy!)
+    const bool generated = sess->synth.process_frame(sess->d12.shared_in11.Get(),
+                                                     sess->d12.shared_out11_rtv.Get());
+    observe_gpu_budget(sess, now_sec, real_frame_ms);
     if (!generated) {
         // Ensure D3D12 waits for D3D11's seed copy before Frame #2 overwrites shared_in12
         sess->d12.signal_d3d11_to_d3d12();
         return false; // Frame #1 seeded history
     }
 
-    // 3. D3D11 copies synthesized frame -> shared_out11, signals fence to D3D12 -> copy to bb0 -> Present
-    sess->d12.ctx11->CopyResource(sess->d12.shared_out11.Get(), sess->synth.generated_texture());
+    // 3. Signal fence D3D11 -> D3D12 -> copy shared_out12 to bb0 -> Present midpoint frame
     if (!sess->d12.copy_src12_to_backbuf(sess->d12.shared_out12.Get(), D3D12_RESOURCE_STATE_COMMON,
                                          bb0.Get(), true)) {
         return false;
     }
     HRESULT hr_gen = do_present(gen_sync, gen_flags);
     if (hr_gen == DXGI_ERROR_WAS_STILL_DRAWING) {
-        sess->d12.copy_src12_to_backbuf(sess->d12.backup12.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+        sess->d12.copy_src12_to_backbuf(sess->d12.shared_in12.Get(), D3D12_RESOURCE_STATE_COMMON,
                                         bb0.Get(), false);
         out_hr = do_present(sync_interval, flags);
         return true;
@@ -585,11 +640,11 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
         return true;
     }
 
-    // 4. Restore original real frame from backup12 into rotated backbuffer -> Present
+    // 4. Restore original real frame directly from shared_in12 into rotated backbuffer -> Present
     const UINT idx1 = sc3->GetCurrentBackBufferIndex();
     ComPtr<ID3D12Resource> bb1;
     if (SUCCEEDED(sc->GetBuffer(idx1, IID_PPV_ARGS(&bb1))) && bb1) {
-        sess->d12.copy_src12_to_backbuf(sess->d12.backup12.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+        sess->d12.copy_src12_to_backbuf(sess->d12.shared_in12.Get(), D3D12_RESOURCE_STATE_COMMON,
                                         bb1.Get(), false);
     }
     out_hr = do_present(sync_interval, flags);
@@ -669,8 +724,12 @@ inline bool is_flip_effect(DXGI_SWAP_EFFECT se) noexcept {
 }
 
 void maybe_tune_d3d11_frame_latency(IUnknown* dev) noexcept {
-    // Preserve the game's native MaximumFrameLatency on NVOF to avoid adding input lag.
-    (void)dev;
+    const int target = g_nv.cfg.effective_max_frame_latency();
+    if (target <= 0 || !dev) return;
+    ComPtr<IDXGIDevice1> dxgi1;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgi1))) && dxgi1) {
+        dxgi1->SetMaximumFrameLatency(static_cast<UINT>(target));
+    }
 }
 
 void attach_swapchain(IDXGISwapChain* sc, IUnknown* dev_or_queue) {
@@ -706,7 +765,7 @@ HRESULT WINAPI hooked_create_sc(IDXGIFactory* self, IUnknown* dev,
     DXGI_SWAP_CHAIN_DESC mod{};
     bool promoted = false;
     ComPtr<ID3D11Device> d11;
-    if (desc && !t_in_nvof_internal &&
+    if (desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
         desc->BufferDesc.Width >= 320 && desc->BufferDesc.Height >= 240 &&
         is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
         (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0 &&
@@ -738,7 +797,7 @@ HRESULT WINAPI hooked_create_sc_hwnd(IDXGIFactory2* self, IUnknown* dev, HWND hw
     DXGI_SWAP_CHAIN_DESC1 mod{};
     bool promoted = false;
     ComPtr<ID3D11Device> d11;
-    if (desc && !t_in_nvof_internal &&
+    if (desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
         desc->Width >= 320 && desc->Height >= 240 &&
         is_flip_effect(desc->SwapEffect) && desc->BufferCount == 2 &&
         (desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0 &&
@@ -782,7 +841,7 @@ HRESULT WINAPI hooked_d3d11_create_dev_sc(
     ID3D11Device** pp_dev, D3D_FEATURE_LEVEL* out_level, ID3D11DeviceContext** pp_ctx) {
     DXGI_SWAP_CHAIN_DESC mod{};
     bool promoted = false;
-    if (sc_desc && !t_in_nvof_internal &&
+    if (sc_desc && !t_in_nvof_internal && g_nv.cfg.effective_triple_buffering() &&
         sc_desc->BufferDesc.Width >= 320 && sc_desc->BufferDesc.Height >= 240 &&
         is_flip_effect(sc_desc->SwapEffect) && sc_desc->BufferCount == 2 &&
         (sc_desc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) == 0) {
@@ -898,7 +957,7 @@ bool initialize(const fm::config::Config& cfg, const fm::gpu::ProbeResult& gpu) 
 
     if (cfg.enable_vulkan) {
         const bool want_timing = cfg.hud_enabled || (cfg.periodic_stats_seconds > 0);
-        fm::nvof_vk::initialize(want_timing);
+        fm::nvof_vk::initialize(want_timing, cfg);
         HMODULE loader_mod = GetModuleHandleW(L"kernelbase.dll");
         void* loader_fn = loader_mod ? reinterpret_cast<void*>(GetProcAddress(loader_mod, "LoadLibraryExW")) : nullptr;
         if (!loader_fn) {
@@ -913,8 +972,11 @@ bool initialize(const fm::config::Config& cfg, const fm::gpu::ProbeResult& gpu) 
     }
 
     set_summary("nvof_ready");
-    FM_LOG_INF("[Checklist 4/6] NVOF+HLSL backend READY (Mode=%s; RTX 20 Turing / RTX 30+ compatible, DX11+DX12+Vulkan!).",
-               nvof_tier_desc());
+    FM_LOG_INF("[Checklist 4/6] NVOF+HLSL backend READY (Mode=%s FlowRes=%s FlowQual=%s Budget=%d%%; DX11+DX12+Vulkan!).",
+               fm::config::quality_mode_name(cfg.quality_mode),
+               fm::config::nvof_flow_res_name(cfg.nvof_flow_res),
+               fm::config::nvof_flow_quality_name(cfg.nvof_flow_quality),
+               cfg.nvof_gpu_budget_percent);
     return true;
 }
 

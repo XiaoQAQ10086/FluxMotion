@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#prerequisites--system-requirements)
-[![Version: v0.1.2-preview](https://img.shields.io/badge/Version-v0.1.2--preview-orange.svg)](#compatibility--project-status)
+[![Version: v0.1.3-preview](https://img.shields.io/badge/Version-v0.1.3--preview-orange.svg)](#compatibility--project-status)
 
 </div>
 
@@ -52,10 +52,10 @@ Ensure the target system satisfies all mandatory prerequisites before deployment
 - **Zero-Restart In-Memory Activation**: Leaves persistent NVIDIA DRS profiles untouched and initializes `NVP_Init_D3D` / `NVP_Init_Vulkan` directly inside the target process, avoiding secondary relaunch rejections from Steam, Epic, or anti-tamper launchers.
 - **64-bit Graphics API Coverage**:
   - **DirectX 12**: Native `NvPresent64` swapchain wrapping and cross-queue GPU fence synchronization.
-  - **DirectX 11**: Preserves native game buffer counts and frame latency settings on Flip-Model swapchains without forcing extra buffering; legacy `BitBlt` (`DISCARD` / `SEQUENTIAL`) swapchains are bridged to D3D12 via a zero-CPU-stall `D3D11Bridge` (`D3D11.4 <-> D3D12` shared fence).
-  - **Vulkan**: `DriverAI` integrates into NVIDIA's official `VK_LAYER_NV_present` layer chain via `nvoglv64.dll`; `NVOF` bridges Vulkan swapchains to D3D11 with zero-copy external Win32 shared textures and timeline semaphores.
-- **Hardened Early-Load Capture**: Hooks `kernelbase.dll!LoadLibraryExW`, `D3D11CreateDevice`, and `CreateDXGIFactory*` so dynamically loaded graphics libraries are reliably intercepted.
-- **RTX 20 Anti-Ghosting Synthesis Pipeline (v0.1.0 Preview)**: Incorporates a 5-tap neighborhood static HUD/text/crosshair lock, 12px multi-scale repetitive-texture alias repair, one-sided disocclusion snapping, thin-foreground contrast protection, and immediate OFA queue flushing.
+  - **DirectX 11**: In `Auto` mode, safely promotes non-waitable Flip-Model swapchains from 2 -> 3 buffers to eliminate backpressure stalls (`Mode=Quality` leaves buffer counts untouched for minimum latency); legacy `BitBlt` (`DISCARD` / `SEQUENTIAL`) swapchains are bridged to D3D12 via a zero-CPU-stall 3-slot `D3D11Bridge` (`D3D11.4 <-> D3D12` shared fence).
+  - **Vulkan**: `DriverAI` integrates into NVIDIA's official `VK_LAYER_NV_present` layer chain via `nvoglv64.dll`; `NVOF` bridges Vulkan swapchains to D3D11 with zero-copy external Win32 shared textures (direct `shared_out` RTV synthesis) and timeline semaphores.
+- **Hardened Early-Load Capture & RTSS Immunity**: Hooks `kernelbase.dll!LoadLibraryExW`, `D3D11CreateDevice`, and `CreateDXGIFactory*`, and patches SwapChain `Present`/`Present1`/`ResizeBuffers` via lock-free COM vtable slots so inline hookers (such as RTSS / MSI Afterburner) cannot clobber hooks.
+- **High-Throughput RTX 20 / NVOF Pipeline (v0.1.3 Overhaul)**: Resolution-aware half-res hardware optical flow (keeping color & synthesis at 100% native resolution for a 4–8× OFA speedup at 1440p/4K), 3-tier error-gated HLSL anti-ghosting shaders (`~0.12–0.33 ms` on 2K moving scenes), non-blocking D3D11 GPU timestamp budget adaptation, and zero-redundant-copy D3D12/Vulkan interop.
 - **Zero-GPU-Overhead Telemetry (`F10`)**: Renders status and frame-rate metrics on an independent layered Win32 window without touching the game's render queue, paired with structured diagnostic logs under `fluxmotion\logs\*.log`.
 
 ---
@@ -97,12 +97,30 @@ Ensure the target system satisfies all mandatory prerequisites before deployment
 
 ## Configuration (`fluxmotion.ini`)
 
-To prevent accidental image degradation or instability, [config/fluxmotion.ini](config/fluxmotion.ini) exposes only essential user options (legacy tuning keys from older builds are silently ignored):
+[config/fluxmotion.ini](config/fluxmotion.ini) works out of the box with `Mode=Auto` while exposing clean backend and performance controls:
 
 ```ini
 [General]
 ; 1 = Enable frame generation, 0 = Disable
 Enabled=1
+; Auto (recommended) | DriverAI | NVOF
+Backend=Auto
+; Auto (smart adaptive, recommended) | Quality | Balanced | Performance
+Mode=Auto
+
+[DriverAI]
+; Safe D3D11 non-waitable triple-buffering: Auto | 0 | 1
+TripleBuffering=Auto
+; D3D11 MaximumFrameLatency: Auto (0=native) | 0..4
+MaxFrameLatency=Auto
+
+[NVOF]
+; Optical flow resolution (color always stays 100% native): Auto | Full | Half
+FlowResolution=Auto
+; Hardware OFA preset: Auto | Slow | Medium | Fast
+FlowQuality=Auto
+; Auto-mode GPU budget (% of frame time, 0 = unlimited, default 25)
+GpuBudgetPercent=25
 
 [Overlay]
 ; In-game top-left HUD: 1 = Show, 0 = Hide
