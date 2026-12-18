@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#prerequisites--system-requirements)
-[![Version: v0.1.1-preview](https://img.shields.io/badge/Version-v0.1.1--preview-orange.svg)](#compatibility--project-status)
+[![Version: v0.1.2-preview](https://img.shields.io/badge/Version-v0.1.2--preview-orange.svg)](#compatibility--project-status)
 
 </div>
 

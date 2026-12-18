@@ -17,6 +17,7 @@
 #include "backends/nvof/nvof_synthesizer.hpp"
 #include "backends/nvof/nvof_vulkan.hpp"
 #include "common/jsonl_logger.hpp"
+#include "common/vtable_hook.hpp"
 #include "core/telemetry_hud.hpp"
 
 namespace fm::nvof {
@@ -48,13 +49,18 @@ DXGI_FORMAT non_srgb(DXGI_FORMAT f) noexcept {
 }
 
 // ============================================================================
-// Per-SwapChain Session (handles both D3D11 native & D3D12 zero-stall SharedFence interop)
+// Per-SwapChain Session (handles both D3D11 native & D3D12 zero-CPU-stall ring-buffered SharedFence interop)
 // ============================================================================
 struct D3D12Interop {
+    static constexpr UINT kCmdSlots = 6; // 3 cmd lists/frame x 2 frames in flight -> 0 CPU wait in steady state
+
     ComPtr<ID3D12Device> dev12;
     ComPtr<ID3D12CommandQueue> queue12;
-    ComPtr<ID3D12CommandAllocator> alloc12;
-    ComPtr<ID3D12GraphicsCommandList> cmd12;
+    ComPtr<ID3D12CommandAllocator> alloc12[kCmdSlots];
+    ComPtr<ID3D12GraphicsCommandList> cmd12[kCmdSlots];
+    std::uint64_t slot_fence[kCmdSlots]{};
+    UINT next_slot = 0;
+
     ComPtr<ID3D12Fence> fence12;
     HANDLE fence_event = nullptr;
     std::uint64_t fence_val = 0;
@@ -77,16 +83,31 @@ struct D3D12Interop {
 
     ~D3D12Interop() { reset(); }
 
+    bool wait_fence_value(std::uint64_t target) noexcept {
+        if (target == 0 || !fence12 || !fence_event) return true;
+        if (fence12->GetCompletedValue() >= target) return true;
+        if (FAILED(fence12->SetEventOnCompletion(target, fence_event))) return false;
+        return WaitForSingleObject(fence_event, 500) == WAIT_OBJECT_0;
+    }
+
     void wait_idle() noexcept {
         if (queue12 && fence12 && fence_event) {
             const std::uint64_t target = ++fence_val;
             if (SUCCEEDED(queue12->Signal(fence12.Get(), target))) {
-                if (fence12->GetCompletedValue() < target) {
-                    fence12->SetEventOnCompletion(target, fence_event);
-                    WaitForSingleObject(fence_event, 500);
-                }
+                (void)wait_fence_value(target);
             }
         }
+    }
+
+    bool acquire_cmd_slot(UINT& out_slot) noexcept {
+        const UINT s = next_slot;
+        next_slot = (next_slot + 1u) % kCmdSlots;
+        if (!wait_fence_value(slot_fence[s])) return false;
+        if (FAILED(alloc12[s]->Reset()) || FAILED(cmd12[s]->Reset(alloc12[s].Get(), nullptr))) {
+            return false;
+        }
+        out_slot = s;
+        return true;
     }
 
     void reset() noexcept {
@@ -101,8 +122,12 @@ struct D3D12Interop {
         shared_out12.Reset();
         shared_in12.Reset();
         fence12.Reset();
-        cmd12.Reset();
-        alloc12.Reset();
+        for (UINT i = 0; i < kCmdSlots; ++i) {
+            cmd12[i].Reset();
+            alloc12[i].Reset();
+            slot_fence[i] = 0;
+        }
+        next_slot = 0;
         dev12.Reset();
         if (fence_event) {
             CloseHandle(fence_event);
@@ -117,9 +142,13 @@ struct D3D12Interop {
         queue12 = q;
         if (FAILED(q->GetDevice(IID_PPV_ARGS(&dev12))) || !dev12) return false;
 
-        if (FAILED(dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc12)))) return false;
-        if (FAILED(dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc12.Get(), nullptr, IID_PPV_ARGS(&cmd12)))) return false;
-        cmd12->Close();
+        for (UINT i = 0; i < kCmdSlots; ++i) {
+            if (FAILED(dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc12[i])))) return false;
+            if (FAILED(dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc12[i].Get(), nullptr, IID_PPV_ARGS(&cmd12[i])))) return false;
+            cmd12[i]->Close();
+            slot_fence[i] = 0;
+        }
+        next_slot = 0;
 
         if (FAILED(dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence12)))) return false;
         fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -211,10 +240,19 @@ struct D3D12Interop {
         return true;
     }
 
+    bool signal_d3d11_to_d3d12() noexcept {
+        if (!ready) return false;
+        const std::uint64_t sig = ++fence_val;
+        if (FAILED(ctx11_4->Signal(fence11.Get(), sig))) return false;
+        ctx11->Flush();
+        return SUCCEEDED(queue12->Wait(fence12.Get(), sig));
+    }
+
     bool copy_backbuf_to_in_and_backup(ID3D12Resource* backbuf) noexcept {
         if (!ready || !backbuf) return false;
-        wait_idle();
-        if (FAILED(alloc12->Reset()) || FAILED(cmd12->Reset(alloc12.Get(), nullptr))) return false;
+        UINT s = 0;
+        if (!acquire_cmd_slot(s)) return false;
+        ID3D12GraphicsCommandList* cl = cmd12[s].Get();
 
         D3D12_RESOURCE_BARRIER b_pre[2]{};
         b_pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -223,10 +261,10 @@ struct D3D12Interop {
         b_pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b_pre[1].Transition = { shared_in12.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST };
-        cmd12->ResourceBarrier(2, b_pre);
+        cl->ResourceBarrier(2, b_pre);
 
-        cmd12->CopyResource(shared_in12.Get(), backbuf);
-        cmd12->CopyResource(backup12.Get(), backbuf);
+        cl->CopyResource(shared_in12.Get(), backbuf);
+        cl->CopyResource(backup12.Get(), backbuf);
 
         D3D12_RESOURCE_BARRIER b_post[2]{};
         b_post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -235,29 +273,27 @@ struct D3D12Interop {
         b_post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b_post[1].Transition = { shared_in12.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                  D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON };
-        cmd12->ResourceBarrier(2, b_post);
+        cl->ResourceBarrier(2, b_post);
 
-        if (FAILED(cmd12->Close())) return false;
-        ID3D12CommandList* lists[] = { cmd12.Get() };
+        if (FAILED(cl->Close())) return false;
+        ID3D12CommandList* lists[] = { cl };
         queue12->ExecuteCommandLists(1, lists);
 
         const std::uint64_t sig = ++fence_val;
         if (FAILED(queue12->Signal(fence12.Get(), sig))) return false;
+        slot_fence[s] = sig;
         return SUCCEEDED(ctx11_4->Wait(fence11.Get(), sig));
     }
 
     bool copy_src12_to_backbuf(ID3D12Resource* src12, D3D12_RESOURCE_STATES src_rest_state,
                                ID3D12Resource* backbuf, bool wait_d3d11) noexcept {
         if (!ready || !src12 || !backbuf) return false;
-        if (wait_d3d11) {
-            const std::uint64_t sig = ++fence_val;
-            if (FAILED(ctx11_4->Signal(fence11.Get(), sig))) return false;
-            ctx11->Flush();
-            if (FAILED(queue12->Wait(fence12.Get(), sig))) return false;
+        if (wait_d3d11 && !signal_d3d11_to_d3d12()) {
+            return false;
         }
-        // Ensure prior allocator work finished before resetting
-        wait_idle();
-        if (FAILED(alloc12->Reset()) || FAILED(cmd12->Reset(alloc12.Get(), nullptr))) return false;
+        UINT s = 0;
+        if (!acquire_cmd_slot(s)) return false;
+        ID3D12GraphicsCommandList* cl = cmd12[s].Get();
 
         D3D12_RESOURCE_BARRIER b_pre[2]{};
         b_pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -266,9 +302,9 @@ struct D3D12Interop {
         b_pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b_pre[1].Transition = { src12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                 src_rest_state, D3D12_RESOURCE_STATE_COPY_SOURCE };
-        cmd12->ResourceBarrier(2, b_pre);
+        cl->ResourceBarrier(2, b_pre);
 
-        cmd12->CopyResource(backbuf, src12);
+        cl->CopyResource(backbuf, src12);
 
         D3D12_RESOURCE_BARRIER b_post[2]{};
         b_post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -277,11 +313,15 @@ struct D3D12Interop {
         b_post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b_post[1].Transition = { src12, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                  D3D12_RESOURCE_STATE_COPY_SOURCE, src_rest_state };
-        cmd12->ResourceBarrier(2, b_post);
+        cl->ResourceBarrier(2, b_post);
 
-        if (FAILED(cmd12->Close())) return false;
-        ID3D12CommandList* lists[] = { cmd12.Get() };
+        if (FAILED(cl->Close())) return false;
+        ID3D12CommandList* lists[] = { cl };
         queue12->ExecuteCommandLists(1, lists);
+        const std::uint64_t sig = ++fence_val;
+        if (SUCCEEDED(queue12->Signal(fence12.Get(), sig))) {
+            slot_fence[s] = sig;
+        }
         return true;
     }
 };
@@ -312,15 +352,12 @@ struct State {
     D3D11CreateDeviceFn orig_d3d11_create_dev = nullptr;
     D3D11CreateDeviceAndSwapChainFn orig_d3d11_create_sc = nullptr;
 
-    PresentFn orig_present = nullptr;
-    Present1Fn orig_present1 = nullptr;
-    ResizeBuffersFn orig_resize = nullptr;
+    fm::vtable::SlotHook present_hook;
+    fm::vtable::SlotHook present1_hook;
+    fm::vtable::SlotHook resize_hook;
     LoadLibraryExWFn orig_load_lib_ex_w = nullptr;
 
     std::atomic_bool factory_hooked{false};
-    std::atomic_bool present_hooked{false};
-    std::atomic_bool present1_hooked{false};
-    std::atomic_bool resize_hooked{false};
     std::atomic_bool active_confirmed{false};
     std::atomic_uint64_t generated_frames{0};
 
@@ -394,17 +431,28 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
 
     sess->hwnd = desc.OutputWindow;
     const int perf_tier = nvof_perf_tier();
+    const bool flip_model = (desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD ||
+                             desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
     const bool allow_tearing = (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
-    const UINT gen_flags = (sync_interval == 0 && allow_tearing && desc.Windowed)
-                               ? DXGI_PRESENT_ALLOW_TEARING
-                               : 0u;
+    UINT gen_flags = (sync_interval == 0 && allow_tearing && desc.Windowed)
+                         ? DXGI_PRESENT_ALLOW_TEARING
+                         : 0u;
+    if (flip_model && sync_interval == 0) {
+        // Avoid stalling the game thread if the DXGI flip queue is momentarily saturated
+        gen_flags |= DXGI_PRESENT_DO_NOT_WAIT;
+    }
     const UINT gen_sync = (sync_interval > 0) ? 1u : 0u;
 
     auto do_present = [&](UINT si, UINT fl) -> HRESULT {
-        if (params1 && g_nv.orig_present1) {
-            return g_nv.orig_present1(static_cast<IDXGISwapChain1*>(sc), si, fl, params1);
+        if (params1) {
+            if (auto p1 = g_nv.present1_hook.original_for<Present1Fn>(sc)) {
+                return p1(static_cast<IDXGISwapChain1*>(sc), si, fl, params1);
+            }
         }
-        return g_nv.orig_present(sc, si, fl);
+        if (auto p0 = g_nv.present_hook.original_for<PresentFn>(sc)) {
+            return p0(sc, si, fl);
+        }
+        return E_UNEXPECTED;
     };
 
     if (!sess->is_d3d12) {
@@ -447,11 +495,17 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
             return false; // Frame #1 seeded history; let caller do normal single Present
         }
 
-        // 1. Write midpoint frame (t=0.5) & Present
+        // 1. Write midpoint frame (t=0.5) & Present (skip gracefully if flip queue busy)
         if (!sess->synth.blit_to_texture(sess->synth.generated_texture(), backbuf.Get())) {
             return false;
         }
         HRESULT hr_gen = do_present(gen_sync, gen_flags);
+        if (hr_gen == DXGI_ERROR_WAS_STILL_DRAWING) {
+            // Queue momentarily full; restore real frame into same backbuffer and present normally
+            sess->synth.blit_to_texture(sess->synth.current_original_texture(), backbuf.Get());
+            out_hr = do_present(sync_interval, flags);
+            return true;
+        }
         if (FAILED(hr_gen)) {
             out_hr = hr_gen;
             return true;
@@ -508,6 +562,8 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
     // 2. Private D3D11 + NVOF synthesizes t=0.5 frame
     const bool generated = sess->synth.process_frame(sess->d12.shared_in11.Get());
     if (!generated) {
+        // Ensure D3D12 waits for D3D11's seed copy before Frame #2 overwrites shared_in12
+        sess->d12.signal_d3d11_to_d3d12();
         return false; // Frame #1 seeded history
     }
 
@@ -518,6 +574,12 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
         return false;
     }
     HRESULT hr_gen = do_present(gen_sync, gen_flags);
+    if (hr_gen == DXGI_ERROR_WAS_STILL_DRAWING) {
+        sess->d12.copy_src12_to_backbuf(sess->d12.backup12.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                        bb0.Get(), false);
+        out_hr = do_present(sync_interval, flags);
+        return true;
+    }
     if (FAILED(hr_gen)) {
         out_hr = hr_gen;
         return true;
@@ -536,8 +598,10 @@ bool run_nvof_present_pair(IDXGISwapChain* sc, UINT sync_interval, UINT flags,
 }
 
 HRESULT WINAPI hooked_present(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
+    const auto orig = g_nv.present_hook.original_for<PresentFn>(sc);
+    if (!orig) return E_UNEXPECTED;
     if (t_in_nvof_present || t_in_nvof_internal) {
-        return g_nv.orig_present(sc, sync_interval, flags);
+        return orig(sc, sync_interval, flags);
     }
     ScopedFlag guard(t_in_nvof_present);
     maybe_boost_render_thread();
@@ -546,7 +610,7 @@ HRESULT WINAPI hooked_present(IDXGISwapChain* sc, UINT sync_interval, UINT flags
     QueryPerformanceCounter(&t0);
     HRESULT hr = S_OK;
     if (!run_nvof_present_pair(sc, sync_interval, flags, nullptr, hr)) {
-        hr = g_nv.orig_present(sc, sync_interval, flags);
+        hr = orig(sc, sync_interval, flags);
     }
     QueryPerformanceCounter(&t1);
 
@@ -561,8 +625,10 @@ HRESULT WINAPI hooked_present(IDXGISwapChain* sc, UINT sync_interval, UINT flags
 
 HRESULT WINAPI hooked_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT flags,
                                const DXGI_PRESENT_PARAMETERS* params) {
+    const auto orig = g_nv.present1_hook.original_for<Present1Fn>(sc);
+    if (!orig) return E_UNEXPECTED;
     if (t_in_nvof_present || t_in_nvof_internal) {
-        return g_nv.orig_present1(sc, sync_interval, flags, params);
+        return orig(sc, sync_interval, flags, params);
     }
     ScopedFlag guard(t_in_nvof_present);
     maybe_boost_render_thread();
@@ -571,7 +637,7 @@ HRESULT WINAPI hooked_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT fla
     QueryPerformanceCounter(&t0);
     HRESULT hr = S_OK;
     if (!run_nvof_present_pair(sc, sync_interval, flags, params, hr)) {
-        hr = g_nv.orig_present1(sc, sync_interval, flags, params);
+        hr = orig(sc, sync_interval, flags, params);
     }
     QueryPerformanceCounter(&t1);
 
@@ -586,6 +652,8 @@ HRESULT WINAPI hooked_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT fla
 
 HRESULT WINAPI hooked_resize_buffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h,
                                      DXGI_FORMAT fmt, UINT flags) {
+    const auto orig = g_nv.resize_hook.original_for<ResizeBuffersFn>(sc);
+    if (!orig) return E_UNEXPECTED;
     if (sc && !t_in_nvof_internal) {
         std::lock_guard<std::mutex> lk(g_nv.sessions_mu);
         if (auto it = g_nv.sessions.find(sc); it != g_nv.sessions.end() && it->second) {
@@ -593,7 +661,7 @@ HRESULT WINAPI hooked_resize_buffers(IDXGISwapChain* sc, UINT count, UINT w, UIN
             it->second->reset_resources();
         }
     }
-    return g_nv.orig_resize(sc, count, w, h, fmt, flags);
+    return orig(sc, count, w, h, fmt, flags);
 }
 
 inline bool is_flip_effect(DXGI_SWAP_EFFECT se) noexcept {
@@ -621,26 +689,14 @@ void attach_swapchain(IDXGISwapChain* sc, IUnknown* dev_or_queue) {
 
     void** vtbl = *reinterpret_cast<void***>(sc);
     if (!vtbl) return;
-    if (vtbl[8] && !g_nv.present_hooked.exchange(true)) {
-        if (MH_CreateHook(vtbl[8], reinterpret_cast<void*>(&hooked_present),
-                          reinterpret_cast<void**>(&g_nv.orig_present)) == MH_OK) {
-            MH_EnableHook(vtbl[8]);
-        }
-    }
-    if (vtbl[13] && !g_nv.resize_hooked.exchange(true)) {
-        if (MH_CreateHook(vtbl[13], reinterpret_cast<void*>(&hooked_resize_buffers),
-                          reinterpret_cast<void**>(&g_nv.orig_resize)) == MH_OK) {
-            MH_EnableHook(vtbl[13]);
-        }
-    }
+    // Patch COM vtable slots directly so inline hookers (e.g. RTSSHooks64.dll) cannot overwrite our Present hook
+    g_nv.present_hook.install(vtbl, 8, reinterpret_cast<void*>(&hooked_present));
+    g_nv.resize_hook.install(vtbl, 13, reinterpret_cast<void*>(&hooked_resize_buffers));
     ComPtr<IDXGISwapChain1> sc1;
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
         void** vtbl1 = *reinterpret_cast<void***>(sc1.Get());
-        if (vtbl1 && vtbl1[22] && !g_nv.present1_hooked.exchange(true)) {
-            if (MH_CreateHook(vtbl1[22], reinterpret_cast<void*>(&hooked_present1),
-                              reinterpret_cast<void**>(&g_nv.orig_present1)) == MH_OK) {
-                MH_EnableHook(vtbl1[22]);
-            }
+        if (vtbl1) {
+            g_nv.present1_hook.install(vtbl1, 22, reinterpret_cast<void*>(&hooked_present1));
         }
     }
 }
@@ -864,6 +920,9 @@ bool initialize(const fm::config::Config& cfg, const fm::gpu::ProbeResult& gpu) 
 
 void shutdown() {
     fm::nvof_vk::shutdown();
+    g_nv.present_hook.restore_all();
+    g_nv.present1_hook.restore_all();
+    g_nv.resize_hook.restore_all();
     {
         std::lock_guard<std::mutex> lk(g_nv.sessions_mu);
         for (auto& kv : g_nv.sessions) {

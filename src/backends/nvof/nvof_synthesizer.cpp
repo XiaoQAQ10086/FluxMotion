@@ -611,6 +611,9 @@ bool NvofSynthesizer::blit_to_texture(ID3D11Texture2D* src_tex, ID3D11Texture2D*
         return true;
     }
 
+    // Isolate D3D11 pipeline state so shader-blit fallback never clobbers the game's render state
+    ScopedD3D11State state_guard(multithread_.Get(), context1_.Get(), fm_state_.Get());
+
     D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
     srvd.Format = make_non_srgb(sd.Format);
     srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;

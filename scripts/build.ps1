@@ -1,10 +1,10 @@
 # FluxMotion One-Click Build, Test, PE Hygiene Gate & Stage Script
-# Usage: .\scripts\build.ps1 [-Config Release|Debug] [-Clean] [-ReleaseTag v0.1.1-preview]
+# Usage: .\scripts\build.ps1 [-Config Release|Debug] [-Clean] [-ReleaseTag v0.1.2-preview]
 param(
     [ValidateSet("Release", "Debug")]
     [string]$Config = "Release",
     [switch]$Clean,
-    [string]$ReleaseTag = "v0.1.1-preview"
+    [string]$ReleaseTag = "v0.1.2-preview"
 )
 
 $ErrorActionPreference = "Stop"

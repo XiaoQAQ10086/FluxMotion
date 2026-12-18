@@ -11,6 +11,7 @@
 #include "common/config.hpp"
 #include "common/fatbin_rewriter.hpp"
 #include "common/nvp_locator.hpp"
+#include "common/vtable_hook.hpp"
 
 namespace {
 
@@ -435,6 +436,47 @@ void test_nvp_cfg_decoder_variants() {
     std::cout << "[PASS] test_nvp_cfg_decoder_variants\n";
 }
 
+void test_vtable_slot_hook() {
+    using DummyFn = int (*)(void*);
+    auto orig_a = +[](void*) -> int { return 11; };
+    auto orig_b = +[](void*) -> int { return 22; };
+    auto detour = +[](void*) -> int { return 99; };
+    auto third_party = +[](void*) -> int { return 77; };
+
+    void* vtbl_a[16]{};
+    void* vtbl_b[16]{};
+    vtbl_a[8] = reinterpret_cast<void*>(orig_a);
+    vtbl_b[8] = reinterpret_cast<void*>(orig_b);
+
+    struct FakeCom { void** vtbl; };
+    FakeCom obj_a{vtbl_a};
+    FakeCom obj_b{vtbl_b};
+
+    fm::vtable::SlotHook hook;
+    EXPECT_TRUE(hook.install(vtbl_a, 8, reinterpret_cast<void*>(detour)));
+    // Idempotent second install on same vtable
+    EXPECT_TRUE(hook.install(vtbl_a, 8, reinterpret_cast<void*>(detour)));
+    EXPECT_EQ(hook.count(), std::size_t{1});
+    EXPECT_TRUE(hook.owns_vtable(vtbl_a));
+    EXPECT_TRUE(!hook.owns_vtable(vtbl_b));
+    EXPECT_EQ(vtbl_a[8], reinterpret_cast<void*>(detour));
+    EXPECT_EQ(hook.original_for<DummyFn>(&obj_a)(&obj_a), 11);
+
+    // Distinct second vtable tracked independently
+    EXPECT_TRUE(hook.install(vtbl_b, 8, reinterpret_cast<void*>(detour)));
+    EXPECT_EQ(hook.count(), std::size_t{2});
+    EXPECT_EQ(hook.original_for<DummyFn>(&obj_b)(&obj_b), 22);
+    EXPECT_EQ(hook.original_raw_for(vtbl_b), reinterpret_cast<void*>(orig_b));
+
+    // Simulate a third-party overlay chaining on top of vtbl_b[8]; restore_all must NOT clobber it!
+    vtbl_b[8] = reinterpret_cast<void*>(third_party);
+    hook.restore_all();
+    EXPECT_EQ(vtbl_a[8], reinterpret_cast<void*>(orig_a));
+    EXPECT_EQ(vtbl_b[8], reinterpret_cast<void*>(third_party));
+    EXPECT_EQ(hook.count(), std::size_t{0});
+    std::cout << "[PASS] test_vtable_slot_hook\n";
+}
+
 } // namespace
 
 int main() {
@@ -442,6 +484,7 @@ int main() {
     test_fatbin_abi_v7_and_v8();
     test_live_driver_62147_readonly();
     test_nvp_cfg_decoder_variants();
+    test_vtable_slot_hook();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] Total assertion failures: " << g_failures << "\n";

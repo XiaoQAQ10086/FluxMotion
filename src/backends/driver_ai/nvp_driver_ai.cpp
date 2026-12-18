@@ -23,6 +23,7 @@
 #include "common/fatbin_rewriter.hpp"
 #include "common/jsonl_logger.hpp"
 #include "common/nvp_locator.hpp"
+#include "common/vtable_hook.hpp"
 #include "core/telemetry_hud.hpp"
 
 namespace fm::driver_ai {
@@ -117,14 +118,10 @@ struct State {
     D3D11CreateDeviceAndSwapChainFn orig_d3d11_create_sc = nullptr;
     D3D12CreateDeviceFn orig_d3d12_create_device = nullptr;
 
-    SwapChainPresentFn  orig_nvp_present = nullptr;
-    SwapChainPresent1Fn orig_nvp_present1 = nullptr;
-    SwapChainPresentFn  orig_dxgi_present = nullptr;
-    SwapChainPresent1Fn orig_dxgi_present1 = nullptr;
-    std::atomic_bool nvp_present_hooked{false};
-    std::atomic_bool nvp_present1_hooked{false};
-    std::atomic_bool dxgi_present_hooked{false};
-    std::atomic_bool dxgi_present1_hooked{false};
+    fm::vtable::SlotHook nvp_present_hook;
+    fm::vtable::SlotHook nvp_present1_hook;
+    fm::vtable::SlotHook dxgi_present_hook;
+    fm::vtable::SlotHook dxgi_present1_hook;
 
     LARGE_INTEGER qpc_freq{};
     std::atomic<HWND> primary_hwnd{nullptr};
@@ -966,14 +963,16 @@ inline void record_present_qpc(const LARGE_INTEGER& t0, const LARGE_INTEGER& t1)
 }
 
 HRESULT WINAPI hooked_nvp_present(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
+    const auto orig = g_state.nvp_present_hook.original_for<SwapChainPresentFn>(sc);
+    if (!orig) return E_UNEXPECTED;
     if (t_in_present_hook) {
-        return g_state.orig_nvp_present(sc, sync_interval, flags);
+        return orig(sc, sync_interval, flags);
     }
     ScopedFlag guard(t_in_present_hook);
 
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    const HRESULT hr = g_state.orig_nvp_present(sc, sync_interval, flags);
+    const HRESULT hr = orig(sc, sync_interval, flags);
     QueryPerformanceCounter(&t1);
 
     if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0) {
@@ -984,14 +983,16 @@ HRESULT WINAPI hooked_nvp_present(IDXGISwapChain* sc, UINT sync_interval, UINT f
 
 HRESULT WINAPI hooked_nvp_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT flags,
                                    const DXGI_PRESENT_PARAMETERS* params) {
+    const auto orig = g_state.nvp_present1_hook.original_for<SwapChainPresent1Fn>(sc);
+    if (!orig) return E_UNEXPECTED;
     if (t_in_present_hook) {
-        return g_state.orig_nvp_present1(sc, sync_interval, flags, params);
+        return orig(sc, sync_interval, flags, params);
     }
     ScopedFlag guard(t_in_present_hook);
 
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    const HRESULT hr = g_state.orig_nvp_present1(sc, sync_interval, flags, params);
+    const HRESULT hr = orig(sc, sync_interval, flags, params);
     QueryPerformanceCounter(&t1);
 
     if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0) {
@@ -1001,14 +1002,17 @@ HRESULT WINAPI hooked_nvp_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT
 }
 
 HRESULT WINAPI hooked_dxgi_present(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
+    const auto orig = g_state.dxgi_present_hook.original_for<SwapChainPresentFn>(sc);
+    if (!orig) return E_UNEXPECTED;
     if (t_in_present_hook) {
-        return g_state.orig_dxgi_present(sc, sync_interval, flags);
+        return orig(sc, sync_interval, flags);
     }
     ScopedFlag guard(t_in_present_hook);
 
     if (sc && g_state.cfg.d3d11_bridge_enabled && g_state.nvp_ready.load()) {
         void** vtbl = *reinterpret_cast<void***>(sc);
-        if (vtbl && !addr_in_nvp(vtbl[8])) {
+        const bool is_nvp_vtbl = vtbl && (addr_in_nvp(vtbl[8]) || g_state.nvp_present_hook.owns_vtable(vtbl));
+        if (vtbl && !is_nvp_vtbl) {
             DXGI_SWAP_CHAIN_DESC desc{};
             const bool eligible = SUCCEEDED(sc->GetDesc(&desc)) &&
                                   desc.BufferDesc.Width >= 320 && desc.BufferDesc.Height >= 240 &&
@@ -1048,7 +1052,7 @@ HRESULT WINAPI hooked_dxgi_present(IDXGISwapChain* sc, UINT sync_interval, UINT 
 
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    const HRESULT hr = g_state.orig_dxgi_present(sc, sync_interval, flags);
+    const HRESULT hr = orig(sc, sync_interval, flags);
     QueryPerformanceCounter(&t1);
     if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0) {
         record_present_qpc(t0, t1);
@@ -1058,14 +1062,16 @@ HRESULT WINAPI hooked_dxgi_present(IDXGISwapChain* sc, UINT sync_interval, UINT 
 
 HRESULT WINAPI hooked_dxgi_present1(IDXGISwapChain1* sc, UINT sync_interval, UINT flags,
                                     const DXGI_PRESENT_PARAMETERS* params) {
+    const auto orig = g_state.dxgi_present1_hook.original_for<SwapChainPresent1Fn>(sc);
+    if (!orig) return E_UNEXPECTED;
     if (t_in_present_hook) {
-        return g_state.orig_dxgi_present1(sc, sync_interval, flags, params);
+        return orig(sc, sync_interval, flags, params);
     }
     ScopedFlag guard(t_in_present_hook);
 
     LARGE_INTEGER t0{}, t1{};
     QueryPerformanceCounter(&t0);
-    const HRESULT hr = g_state.orig_dxgi_present1(sc, sync_interval, flags, params);
+    const HRESULT hr = orig(sc, sync_interval, flags, params);
     QueryPerformanceCounter(&t1);
     if (SUCCEEDED(hr) && (flags & DXGI_PRESENT_TEST) == 0) {
         record_present_qpc(t0, t1);
@@ -1080,40 +1086,26 @@ void arm_present_hooks_for_swapchain(IDXGISwapChain* sc, bool is_nvp_wrapper) {
 
     const bool need_timing = g_state.cfg.hud_enabled || (g_state.cfg.periodic_stats_seconds > 0);
 
+    // Use COM vtable slot patching instead of MinHook inline detours on Present/Present1 so
+    // third-party overlays (e.g. RTSSHooks64.dll) that overwrite dxgi!Present prologues cannot kill our hook.
     if (is_nvp_wrapper) {
         // Zero-overhead escape hatch when HUD=0 and Stats=0
         if (!need_timing) return;
-        if (vtbl[8] && !g_state.nvp_present_hooked.exchange(true)) {
-            if (MH_CreateHook(vtbl[8], reinterpret_cast<void*>(&hooked_nvp_present),
-                              reinterpret_cast<void**>(&g_state.orig_nvp_present)) == MH_OK) {
-                MH_EnableHook(vtbl[8]);
-            }
-        }
+        g_state.nvp_present_hook.install(vtbl, 8, reinterpret_cast<void*>(&hooked_nvp_present));
         Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
         if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
             void** vtbl1 = *reinterpret_cast<void***>(sc1.Get());
-            if (vtbl1 && vtbl1[22] && !g_state.nvp_present1_hooked.exchange(true)) {
-                if (MH_CreateHook(vtbl1[22], reinterpret_cast<void*>(&hooked_nvp_present1),
-                                  reinterpret_cast<void**>(&g_state.orig_nvp_present1)) == MH_OK) {
-                    MH_EnableHook(vtbl1[22]);
-                }
+            if (vtbl1) {
+                g_state.nvp_present1_hook.install(vtbl1, 22, reinterpret_cast<void*>(&hooked_nvp_present1));
             }
         }
     } else {
-        if (vtbl[8] && !g_state.dxgi_present_hooked.exchange(true)) {
-            if (MH_CreateHook(vtbl[8], reinterpret_cast<void*>(&hooked_dxgi_present),
-                              reinterpret_cast<void**>(&g_state.orig_dxgi_present)) == MH_OK) {
-                MH_EnableHook(vtbl[8]);
-            }
-        }
+        g_state.dxgi_present_hook.install(vtbl, 8, reinterpret_cast<void*>(&hooked_dxgi_present));
         Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
         if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
             void** vtbl1 = *reinterpret_cast<void***>(sc1.Get());
-            if (vtbl1 && vtbl1[22] && !g_state.dxgi_present1_hooked.exchange(true)) {
-                if (MH_CreateHook(vtbl1[22], reinterpret_cast<void*>(&hooked_dxgi_present1),
-                                  reinterpret_cast<void**>(&g_state.orig_dxgi_present1)) == MH_OK) {
-                    MH_EnableHook(vtbl1[22]);
-                }
+            if (vtbl1) {
+                g_state.dxgi_present1_hook.install(vtbl1, 22, reinterpret_cast<void*>(&hooked_dxgi_present1));
             }
         }
     }
@@ -1122,7 +1114,12 @@ void arm_present_hooks_for_swapchain(IDXGISwapChain* sc, bool is_nvp_wrapper) {
 void inspect_and_maybe_hook_swapchain(IDXGISwapChain* sc, const char* api_tag) {
     if (!sc) return;
     void** vtbl = *reinterpret_cast<void***>(sc);
-    const bool wrapped = vtbl && addr_in_nvp(vtbl[8]);
+    void* raw_present = vtbl ? vtbl[8] : nullptr;
+    if (vtbl) {
+        if (void* p = g_state.nvp_present_hook.original_raw_for(vtbl)) raw_present = p;
+        else if (void* p2 = g_state.dxgi_present_hook.original_raw_for(vtbl)) raw_present = p2;
+    }
+    const bool wrapped = vtbl && (addr_in_nvp(raw_present) || g_state.nvp_present_hook.owns_vtable(vtbl));
 
     DXGI_SWAP_CHAIN_DESC desc{};
     const bool got_desc = SUCCEEDED(sc->GetDesc(&desc));
@@ -1135,10 +1132,10 @@ void inspect_and_maybe_hook_swapchain(IDXGISwapChain* sc, const char* api_tag) {
     const char* api_short = is_d3d12 ? "D3D12" : "D3D11";
 
     wchar_t owner_name[MAX_PATH] = L"<unknown>";
-    if (vtbl && vtbl[8]) {
+    if (raw_present) {
         HMODULE owner = nullptr;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(vtbl[8]), &owner) && owner) {
+                               reinterpret_cast<LPCWSTR>(raw_present), &owner) && owner) {
             GetModuleFileNameW(owner, owner_name, MAX_PATH);
         }
     }
@@ -1393,6 +1390,10 @@ bool initialize(const fm::config::Config& cfg, const fm::gpu::ProbeResult& gpu) 
 
 void shutdown() {
     fm::vulkan_hooks::shutdown();
+    g_state.nvp_present_hook.restore_all();
+    g_state.nvp_present1_hook.restore_all();
+    g_state.dxgi_present_hook.restore_all();
+    g_state.dxgi_present1_hook.restore_all();
     SetEnvironmentVariableW(L"NVPRESENT_ENABLE_SMOOTH_MOTION", nullptr);
     {
         std::lock_guard<std::mutex> lk(g_state.bridge_mu);

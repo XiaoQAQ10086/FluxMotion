@@ -8,7 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#前置条件与运行要求)
-[![Version: v0.1.1-preview](https://img.shields.io/badge/Version-v0.1.1--preview-orange.svg)](#支持矩阵与项目状态)
+[![Version: v0.1.2-preview](https://img.shields.io/badge/Version-v0.1.2--preview-orange.svg)](#支持矩阵与项目状态)
 
 </div>
 
